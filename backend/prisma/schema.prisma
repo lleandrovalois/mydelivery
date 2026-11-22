@@ -1,0 +1,83 @@
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Product {
+  id          String      @id @default(cuid())
+  nome        String
+  categoria   String      // Salgados Fritos, Salgados Assados, Doces Tradicionais, Bolos/Tortas, Kits Festa, Bebidas
+  unidade     String      // Unidade, Cento, Meio Cento, Kg
+  preco       Float
+  descricao   String?
+  ativo       Boolean     @default(true)
+  imagemUrl   String?
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  orderItems  OrderItem[]
+}
+
+model Client {
+  id          String   @id @default(cuid())
+  nome        String
+  telefone    String   @unique
+  endereco    String?
+  bairro      String?
+  cidade      String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  orders      Order[]
+}
+
+model Order {
+  id                String      @id @default(cuid())
+  numero            String      @unique // #001, #002...
+  clienteId         String
+  cliente           Client      @relation(fields: [clienteId], references: [id])
+  status            String      @default("NOVO_ORCAMENTO") // NOVO_ORCAMENTO, CONFIRMADO, EM_PRODUCAO, PRONTO_ENTREGA, CONCLUIDO, CANCELADO
+  origem            String      @default("WHATSAPP_BOT") // WHATSAPP_BOT, MANUAL
+  tipoEntrega       String      @default("ENTREGA") // ENTREGA, RETIRADA
+  dataHoraEntrega   DateTime
+  taxaEntrega       Float       @default(0)
+  subtotal          Float       @default(0)
+  total             Float       @default(0)
+  formaPagamento    String      @default("PIX") // PIX, CARTAO, DINHEIRO
+  statusPagamento   String      @default("PENDENTE") // PENDENTE, SINAL_PAGO, PAGO_INTEGRAL
+  valorSinal        Float       @default(0)
+  observacoesGerais String?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  itens             OrderItem[]
+}
+
+model OrderItem {
+  id            String   @id @default(cuid())
+  pedidoId      String
+  pedido        Order    @relation(fields: [pedidoId], references: [id], onDelete: Cascade)
+  produtoId     String?
+  produto       Product? @relation(fields: [produtoId], references: [id])
+  nomeProduto   String
+  unidade       String
+  precoUnitario Float
+  quantidade    Float
+  subtotal      Float
+  observacao    String?
+}
+
+model StoreSettings {
+  id                     String   @id @default("default")
+  nomeLoja               String   @default("Doceria & Salgateria Sabor Real")
+  telefoneLoja           String   @default("5511987654321")
+  chavePix               String   @default("contato@saborreal.com.br")
+  taxaEntregaPadrao      Float    @default(10.0)
+  evolutionApiUrl        String?
+  evolutionApiKey        String?
+  evolutionInstance      String?
+  notificarWhatsAppStatus Boolean  @default(true)
+  botApiKey              String   @default("doceria_secret_bot_key_2026")
+  updatedAt              DateTime @updatedAt
+}
