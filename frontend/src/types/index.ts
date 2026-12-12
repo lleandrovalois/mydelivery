@@ -105,6 +105,44 @@ export interface PublicDeliveryInfo {
   };
 }
 
+export interface PublicTrackingInfo {
+  numero: string;
+  status: OrderStatus;
+  tipoEntrega: 'ENTREGA' | 'RETIRADA';
+  enderecoEntrega?: string | null;
+  dataHoraEntrega: string;
+  despachadoEm?: string | null;
+  entregueEm?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  subtotal: number;
+  taxaEntrega: number;
+  total: number;
+  valorSinal: number;
+  formaPagamento: 'PIX' | 'CARTAO' | 'DINHEIRO';
+  statusPagamento: PaymentStatus;
+  clientePrimeiroNome: string;
+  entregadorPrimeiroNome?: string | null;
+  localizacaoEntregador?: {
+    lat: number;
+    lng: number;
+    updatedAt?: string | null;
+  } | null;
+  itens: {
+    nomeProduto: string;
+    unidade: string;
+    quantidade: number;
+    subtotal: number;
+  }[];
+  loja: {
+    nomeLoja: string;
+    subtituloLoja: string;
+    telefoneLoja: string;
+    percentualSinal: number;
+    chavePix: string;
+  };
+}
+
 export interface Order {
   id: string;
   numero: string;
@@ -126,6 +164,7 @@ export interface Order {
   entregador?: Courier | null;
   deliveryToken?: string | null;
   deliveryTokenExp?: string | null;
+  trackingToken?: string | null;
   despachadoEm?: string | null;
   entregueEm?: string | null;
   ocorrenciaMotivo?: string | null;

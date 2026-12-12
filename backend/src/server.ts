@@ -18,6 +18,7 @@ import settingsRoutes from './routes/settingsRoutes.js';
 import statsRoutes from './routes/statsRoutes.js';
 import courierRoutes from './routes/courierRoutes.js';
 import deliveryRoutes from './routes/deliveryRoutes.js';
+import trackingRoutes from './routes/trackingRoutes.js';
 
 dotenv.config();
 
@@ -72,6 +73,9 @@ app.use('/api/bot', botRoutes);
 
 // Rotas Públicas do Entregador (autenticadas via deliveryToken único por pedido)
 app.use('/api/entrega', deliveryRoutes);
+
+// Rotas Públicas de Acompanhamento do Cliente (autenticadas via trackingToken único por pedido)
+app.use('/api/acompanhar', trackingRoutes);
 
 // Endpoint SSE em Tempo Real (PROTEGIDO por login admin)
 app.get('/api/events', requireAdminAuth, (req: Request, res: Response) => {

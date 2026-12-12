@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { PrismaClient } from '@prisma/client';
 
 export const prisma = new PrismaClient();
@@ -46,6 +47,18 @@ export async function initDatabase(): Promise<void> {
           data: { enderecoEntrega: addr },
         });
       }
+    }
+
+    // Backfill idempotente de trackingToken para pedidos existentes sem token de acompanhamento
+    const ordersWithoutTracking = await prisma.order.findMany({
+      where: { trackingToken: null },
+      select: { id: true },
+    });
+    for (const ord of ordersWithoutTracking) {
+      await prisma.order.update({
+        where: { id: ord.id },
+        data: { trackingToken: crypto.randomBytes(16).toString('hex') },
+      });
     }
   } catch (err) {
     console.error('[DB] Aviso ao migrar histórico inicial de endereços:', err);

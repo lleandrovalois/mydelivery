@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   MapPin,
   Navigation,
@@ -11,6 +11,7 @@ import {
   Clock,
   DollarSign,
   Send,
+  Radio,
 } from 'lucide-react';
 import { PublicDeliveryInfo } from '../types/index.ts';
 import { api, buildWhatsAppUrl, formatCurrency, formatDateTime, formatPhone } from '../services/api.ts';
@@ -41,6 +42,62 @@ export const DeliveryDriverPage: React.FC<DeliveryDriverPageProps> = ({ token })
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'warning' | 'error'; text: string } | null>(null);
 
+  const [sharingGps, setSharingGps] = useState(false);
+  const [gpsStatus, setGpsStatus] = useState<string | null>(null);
+  const watchIdRef = useRef<number | null>(null);
+  const lastSentAtRef = useRef<number>(0);
+
+  const stopGps = () => {
+    if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(watchIdRef.current);
+      watchIdRef.current = null;
+    }
+    setSharingGps(false);
+  };
+
+  useEffect(() => {
+    return () => stopGps();
+  }, []);
+
+  const toggleGpsSharing = () => {
+    if (sharingGps) {
+      stopGps();
+      setGpsStatus('Compartilhamento de localização pausado.');
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsStatus('Seu navegador não suporta GPS.');
+      return;
+    }
+    setGpsStatus('Obtendo sinal de GPS...');
+    setSharingGps(true);
+    lastSentAtRef.current = 0;
+
+    watchIdRef.current = navigator.geolocation.watchPosition(
+      async (pos) => {
+        const now = Date.now();
+        if (now - lastSentAtRef.current < 10000) return;
+        lastSentAtRef.current = now;
+        try {
+          await api.updatePublicDeliveryLocation(token, pos.coords.latitude, pos.coords.longitude);
+          const hora = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+          setGpsStatus(`Localização ao vivo enviada às ${hora}`);
+        } catch {
+          setGpsStatus('Tentando reconectar envio de localização...');
+        }
+      },
+      (err) => {
+        stopGps();
+        setGpsStatus(
+          err.code === 1
+            ? 'Permissão de localização negada no aparelho.'
+            : 'Não foi possível obter sinal de GPS agora.'
+        );
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+    );
+  };
+
   const loadDelivery = async () => {
     try {
       setLoading(true);
@@ -64,6 +121,7 @@ export const DeliveryDriverPage: React.FC<DeliveryDriverPageProps> = ({ token })
       setSubmitting(true);
       setFeedback(null);
       const res = await api.completePublicDelivery(token, obsEntrega);
+      stopGps();
       setFeedback({ type: 'success', text: res.mensagem });
       setObsEntrega('');
       setShowIncidentForm(false);
@@ -317,6 +375,38 @@ export const DeliveryDriverPage: React.FC<DeliveryDriverPageProps> = ({ token })
             ))}
           </div>
         </div>
+
+        {/* Compartilhamento de GPS ao Vivo (Opcional) */}
+        {!isFinished && (
+          <div
+            className={`p-4 rounded-2xl border shadow-sm space-y-2 ${
+              sharingGps ? 'bg-purple-50 border-purple-300' : 'bg-white border-stone-200'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center space-x-2">
+                <Radio className={`w-4 h-4 ${sharingGps ? 'text-purple-600 animate-pulse' : 'text-stone-400'}`} />
+                <span className="text-xs font-extrabold text-chocolate-900">
+                  Localização ao vivo para o cliente
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={toggleGpsSharing}
+                className={`px-3 py-1.5 rounded-xl text-xs font-extrabold transition-colors ${
+                  sharingGps
+                    ? 'bg-purple-600 hover:bg-purple-700 text-white'
+                    : 'bg-purple-100 hover:bg-purple-200 text-purple-900'
+                }`}
+              >
+                {sharingGps ? 'Parar GPS' : 'Ativar GPS'}
+              </button>
+            </div>
+            <p className="text-[11px] text-stone-500">
+              {gpsStatus || 'Ative ao sair com o pedido para o cliente acompanhar sua rota no mapa em tempo real.'}
+            </p>
+          </div>
+        )}
 
         {/* Botões de Ação do Entregador */}
         {!isFinished && (

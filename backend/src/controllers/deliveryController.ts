@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { prisma } from '../db.js';
 import { sseService } from '../services/sseService.js';
 import { evolutionService } from '../services/evolutionService.js';
+import { emitTrackingUpdate } from './trackingController.js';
 
 const ORDER_INCLUDE = {
   cliente: {
@@ -153,6 +154,8 @@ export const deliveryController = {
         data: {
           status: 'CONCLUIDO',
           entregueEm: agora,
+          driverLat: null,
+          driverLng: null,
           ocorrenciaResolvida: true,
           observacoesGerais: obsAtualizadas,
         },
@@ -160,6 +163,7 @@ export const deliveryController = {
       });
 
       sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
       sseService.broadcast('DELIVERY_COMPLETED', {
         id: atualizado.id,
         numero: atualizado.numero,
@@ -258,6 +262,49 @@ export const deliveryController = {
     } catch (error) {
       console.error('Erro ao registrar ocorrência de entrega:', error);
       return res.status(500).json({ error: 'Erro ao registrar ocorrência' });
+    }
+  },
+
+  async atualizarLocalizacaoPorToken(req: Request, res: Response) {
+    try {
+      const token = String(req.params.token || '').trim();
+      const lat = Number(req.body?.lat);
+      const lng = Number(req.body?.lng);
+
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        return res.status(400).json({ error: 'Coordenadas inválidas.' });
+      }
+
+      const order = await prisma.order.findUnique({
+        where: { deliveryToken: token },
+        select: { id: true, status: true, deliveryTokenExp: true, trackingToken: true },
+      });
+
+      if (!order) {
+        return res.status(404).json({ error: 'Link de entrega não encontrado.' });
+      }
+      if (order.status === 'CONCLUIDO' || order.status === 'CANCELADO') {
+        return res.status(400).json({ error: 'Entrega já finalizada.' });
+      }
+      if (order.deliveryTokenExp && new Date(order.deliveryTokenExp) < new Date()) {
+        return res.status(410).json({ error: 'Link expirado.' });
+      }
+
+      const now = new Date();
+      await prisma.order.update({
+        where: { id: order.id },
+        data: {
+          driverLat: lat,
+          driverLng: lng,
+          driverLocAt: now,
+        },
+      });
+
+      emitTrackingUpdate(order.trackingToken);
+      return res.json({ success: true, updatedAt: now.toISOString() });
+    } catch (error) {
+      console.error('Erro ao atualizar localização do entregador:', error);
+      return res.status(500).json({ error: 'Erro ao atualizar localização' });
     }
   },
 };

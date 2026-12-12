@@ -72,6 +72,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const [dispatching, setDispatching] = useState(false);
   const [dispatchFeedback, setDispatchFeedback] = useState<string | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedTrackLink, setCopiedTrackLink] = useState(false);
 
   const [incidentMsg, setIncidentMsg] = useState('');
   const [sendingIncidentMsg, setSendingIncidentMsg] = useState(false);
@@ -116,6 +117,16 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const currentMagicLink = order.deliveryToken
     ? `${window.location.origin}/entrega/${order.deliveryToken}`
     : '';
+  const customerTrackingLink = order.trackingToken
+    ? `${window.location.origin}/acompanhar/${order.trackingToken}`
+    : '';
+
+  const handleCopyTrackLink = () => {
+    if (!customerTrackingLink) return;
+    navigator.clipboard.writeText(customerTrackingLink);
+    setCopiedTrackLink(true);
+    setTimeout(() => setCopiedTrackLink(false), 2500);
+  };
 
   const handleDispatch = async (enviarWhatsApp: boolean) => {
     try {
@@ -488,6 +499,53 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               )}
             </div>
           </div>
+
+          {/* Link de Acompanhamento do Cliente */}
+          {customerTrackingLink && (
+            <div className="bg-white p-4 rounded-2xl border border-emerald-200 shadow-sm space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-emerald-800 flex items-center space-x-1.5">
+                  <MapPin className="w-4 h-4 text-emerald-600" />
+                  <span>Link de Acompanhamento do Cliente (Ao Vivo)</span>
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-2 bg-emerald-50/70 border border-emerald-200 px-3 py-2 rounded-xl">
+                <span className="text-[11px] font-mono text-emerald-950 truncate">{customerTrackingLink}</span>
+                <div className="flex items-center space-x-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleCopyTrackLink}
+                    className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100 text-[11px] font-bold"
+                  >
+                    {copiedTrackLink ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedTrackLink ? 'Copiado' : 'Copiar'}</span>
+                  </button>
+                  <a
+                    href={buildWhatsAppUrl(
+                      order.cliente.telefone,
+                      `Olá, ${order.cliente.nome}! Acompanhe o status do seu pedido *${order.numero}* (${nomeLoja}) em tempo real por este link:\n${customerTrackingLink}`
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold"
+                    title="Enviar link de acompanhamento no WhatsApp do cliente"
+                  >
+                    <MessageCircle className="w-3 h-3" />
+                    <span>WhatsApp</span>
+                  </a>
+                  <a
+                    href={customerTrackingLink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="p-1.5 rounded-lg bg-white border border-emerald-200 text-emerald-800 hover:bg-emerald-100"
+                    title="Visualizar tela do cliente"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Despacho & Link Mágico do Entregador */}
           {order.tipoEntrega === 'ENTREGA' && order.status !== 'CONCLUIDO' && order.status !== 'CANCELADO' && (

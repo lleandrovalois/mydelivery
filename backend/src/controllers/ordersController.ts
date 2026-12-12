@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { prisma } from '../db.js';
 import { sseService } from '../services/sseService.js';
 import { evolutionService } from '../services/evolutionService.js';
+import { emitTrackingUpdate } from './trackingController.js';
 import {
   buildExactPhoneVariants,
   cleanAddressText,
@@ -194,6 +195,7 @@ export const ordersController = {
             statusPagamento,
             valorSinal,
             observacoesGerais,
+            trackingToken: crypto.randomBytes(16).toString('hex'),
             itens: { create: orderItemsData },
           },
           include: ORDER_INCLUDE,
@@ -301,6 +303,7 @@ export const ordersController = {
       });
 
       sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
       return res.json(atualizado);
     } catch (error) {
       console.error('Erro ao atualizar pedido:', error);
@@ -326,11 +329,15 @@ export const ordersController = {
 
       const pedidoAtualizado = await prisma.order.update({
         where: { id },
-        data: { status },
+        data: {
+          status,
+          ...(status === 'CONCLUIDO' ? { entregueEm: new Date(), driverLat: null, driverLng: null } : {}),
+        },
         include: ORDER_INCLUDE,
       });
 
       sseService.broadcast('ORDER_UPDATED', pedidoAtualizado);
+      emitTrackingUpdate(pedidoAtualizado.trackingToken);
 
       if (statusMudou) {
         evolutionService.notifyOrderStatus(id, status).catch((err) =>
@@ -372,6 +379,7 @@ export const ordersController = {
       });
 
       sseService.broadcast('ORDER_UPDATED', pedidoAtualizado);
+      emitTrackingUpdate(pedidoAtualizado.trackingToken);
 
       if (pagamentoMudou && (statusPagamento === 'SINAL_PAGO' || statusPagamento === 'PAGO_INTEGRAL')) {
         evolutionService.notifyPaymentStatus(id, statusPagamento).catch((err) =>
@@ -427,6 +435,7 @@ export const ordersController = {
       });
 
       sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
 
       // Se mudou o status para PRONTO_ENTREGA agora, avisa o cliente (como já ocorre no Kanban)
       if (statusMudouParaEntrega) {
@@ -550,6 +559,7 @@ export const ordersController = {
         include: ORDER_INCLUDE,
       });
       sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
       return res.json(atualizado);
     } catch (error) {
       console.error('Erro ao resolver ocorrência:', error);

@@ -77,8 +77,12 @@ model Order {
   entregador          Courier?    @relation(fields: [entregadorId], references: [id], onDelete: SetNull)
   deliveryToken       String?     @unique
   deliveryTokenExp    DateTime?
+  trackingToken       String?     @unique
   despachadoEm        DateTime?
   entregueEm          DateTime?
+  driverLat           Float?
+  driverLng           Float?
+  driverLocAt         DateTime?
   ocorrenciaMotivo    String?
   ocorrenciaObs       String?
   ocorrenciaEm        DateTime?

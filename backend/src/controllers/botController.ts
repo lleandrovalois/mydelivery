@@ -1,7 +1,9 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
 import { prisma } from '../db.js';
 import { sseService } from '../services/sseService.js';
 import { isGlobalBotPaused } from './settingsController.js';
+import { buildTrackingUrl, emitTrackingUpdate } from './trackingController.js';
 import {
   buildExactPhoneVariants,
   cleanAddressText,
@@ -191,6 +193,7 @@ export const botController = {
         dataHoraEntrega: o.dataHoraEntrega,
         total: o.total,
         valorSinal: o.valorSinal,
+        linkAcompanhamento: buildTrackingUrl(o.trackingToken),
         createdAt: o.createdAt,
         itens: o.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`),
       }));
@@ -521,6 +524,7 @@ export const botController = {
             statusPagamento: 'PENDENTE',
             valorSinal: sinalCalculado,
             observacoesGerais: observacoesFinais || null,
+            trackingToken: crypto.randomBytes(16).toString('hex'),
             itens: {
               create: orderItemsData,
             },
@@ -534,6 +538,7 @@ export const botController = {
                 },
               },
             },
+            entregador: true,
             itens: {
               include: { produto: true },
             },
@@ -558,6 +563,7 @@ export const botController = {
           percentualSinal,
           valorSinal: sinalCalculado,
           chavePix: settings?.chavePix || '',
+          linkAcompanhamento: buildTrackingUrl(novoPedido.trackingToken),
         },
       });
     } catch (error) {
@@ -713,6 +719,7 @@ export const botController = {
       });
 
       sseService.broadcast('ORDER_UPDATED', pedidoCancelado);
+      emitTrackingUpdate(pedidoCancelado.trackingToken);
       sseService.broadcast('ORDER_CANCELLED_BOT', {
         id: pedidoCancelado.id,
         numero: pedidoCancelado.numero,

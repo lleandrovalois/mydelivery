@@ -6,6 +6,7 @@ import {
   Client,
   Courier,
   PublicDeliveryInfo,
+  PublicTrackingInfo,
   StoreSettings,
   PublicBranding,
   DashboardStats,
@@ -353,6 +354,28 @@ export const api = {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || 'Falha ao reportar ocorrência');
+    return data;
+  },
+
+  async updatePublicDeliveryLocation(
+    token: string,
+    lat: number,
+    lng: number
+  ): Promise<{ success: boolean; updatedAt: string }> {
+    const res = await fetch(`${API_BASE}/entrega/${encodeURIComponent(token)}/localizacao`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lat, lng }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao enviar localização');
+    return data;
+  },
+
+  async getPublicTracking(token: string): Promise<PublicTrackingInfo> {
+    const res = await fetch(`${API_BASE}/acompanhar/${encodeURIComponent(token)}`, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Link de acompanhamento inválido.');
     return data;
   },
 };

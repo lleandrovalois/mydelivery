@@ -10,6 +10,7 @@ import { OrderModal } from './components/OrderModal.tsx';
 import { KitchenTicketModal } from './components/KitchenTicketModal.tsx';
 import { NewOrderModal } from './components/NewOrderModal.tsx';
 import { DeliveryDriverPage } from './components/DeliveryDriverPage.tsx';
+import { OrderTrackingPage } from './components/OrderTrackingPage.tsx';
 import {
   Order,
   OrderStatus,
@@ -23,10 +24,14 @@ import { audioAlert } from './services/audioAlert.ts';
 import { Bot, X, WifiOff, QrCode, Image as ImageIcon, XCircle, PauseCircle, PlayCircle, AlertTriangle, CheckCircle2 } from 'lucide-react';
 
 export function App() {
-  const deliveryMatch =
-    typeof window !== 'undefined' ? window.location.pathname.match(/^\/entrega\/([a-zA-Z0-9_-]+)\/?$/) : null;
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '';
+  const deliveryMatch = pathname.match(/^\/entrega\/([a-zA-Z0-9_-]+)\/?$/);
   if (deliveryMatch && deliveryMatch[1]) {
     return <DeliveryDriverPage token={deliveryMatch[1]} />;
+  }
+  const trackingMatch = pathname.match(/^\/acompanhar\/([a-zA-Z0-9_-]+)\/?$/);
+  if (trackingMatch && trackingMatch[1]) {
+    return <OrderTrackingPage token={trackingMatch[1]} />;
   }
   return <AdminApp />;
 }

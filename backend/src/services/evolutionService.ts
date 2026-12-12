@@ -1,5 +1,6 @@
 import { prisma } from '../db.js';
 import { formatBRL } from '../utils/orderHelpers.js';
+import { buildTrackingUrl } from '../controllers/trackingController.js';
 
 const recentNotifications = new Map<string, number>();
 const DEDUP_WINDOW_MS = 60 * 1000;
@@ -168,11 +169,17 @@ export const evolutionService = {
       const mensagemStatus = statusMap[novoStatus];
       if (!mensagemStatus) return { sent: false, reason: 'status_not_notifiable' };
 
+      const trackingUrl =
+        novoStatus !== 'CONCLUIDO' && novoStatus !== 'CANCELADO'
+          ? buildTrackingUrl(order.trackingToken)
+          : null;
+
       const mensagem =
         `Olá, *${order.cliente.nome}*!\n\n` +
         `Atualização sobre o seu pedido *${order.numero}* (*${nomeLoja}*):\n` +
-        `${mensagemStatus}\n\n` +
-        `Qualquer dúvida estamos à disposição!`;
+        `${mensagemStatus}\n` +
+        (trackingUrl ? `\n📍 *Acompanhe seu pedido ao vivo:*\n${trackingUrl}\n` : '') +
+        `\nQualquer dúvida estamos à disposição!`;
 
       const phone = formatWhatsAppPhone(order.cliente.telefone);
       recentNotifications.set(dedupKey, now);
@@ -241,6 +248,9 @@ export const evolutionService = {
       const restante = Math.max(0, Math.round((order.total - order.valorSinal) * 100) / 100);
       const restanteFmt = formatBRL(restante);
 
+      const trackingUrl = buildTrackingUrl(order.trackingToken);
+      const trackingLine = trackingUrl ? `\n\n📍 *Acompanhe seu pedido ao vivo:*\n${trackingUrl}` : '';
+
       let mensagem = '';
       if (novoStatusPagamento === 'SINAL_PAGO') {
         mensagem =
@@ -250,14 +260,17 @@ export const evolutionService = {
           `💰 *Resumo do Pagamento:*\n` +
           `• Total do pedido: ${totalFmt}\n` +
           `• Sinal recebido (${percentualSinal}%): ${sinalFmt}\n` +
-          `• Saldo restante: ${restanteFmt}\n\n` +
-          `Muito obrigado! Qualquer dúvida estamos à disposição!`;
+          `• Saldo restante: ${restanteFmt}` +
+          trackingLine +
+          `\n\nMuito obrigado! Qualquer dúvida estamos à disposição!`;
       } else {
         mensagem =
           `Olá, *${order.cliente.nome}*!\n\n` +
           `🎉✅ *Pagamento Integral (100%) Confirmado!*\n` +
           `Recebemos o pagamento total de *${totalFmt}* referente ao seu pedido *${order.numero}* (*${nomeLoja}*).\n\n` +
-          `Seu pedido está *100% quitado*! Muito obrigado pela preferência! Qualquer dúvida estamos à disposição!`;
+          `Seu pedido está *100% quitado*!` +
+          trackingLine +
+          `\n\nMuito obrigado pela preferência! Qualquer dúvida estamos à disposição!`;
       }
 
       const phone = formatWhatsAppPhone(order.cliente.telefone);
