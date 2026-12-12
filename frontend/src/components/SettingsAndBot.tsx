@@ -18,9 +18,10 @@ import {
   PauseCircle,
   PlayCircle,
   Clock,
+  Truck,
 } from 'lucide-react';
-import { BairroTaxa, StoreSettings } from '../types/index.ts';
-import { api, formatDateTime, WhatsAppStatus } from '../services/api.ts';
+import { BairroTaxa, Courier, StoreSettings } from '../types/index.ts';
+import { api, formatDateTime, formatPhone, WhatsAppStatus } from '../services/api.ts';
 
 interface SettingsAndBotProps {
   settings: StoreSettings | null;
@@ -62,6 +63,42 @@ export const SettingsAndBot: React.FC<SettingsAndBotProps> = ({
   const [taxasBairro, setTaxasBairro] = useState<BairroTaxa[]>(settings?.taxasPorBairroParsed || []);
   const [novoBairro, setNovoBairro] = useState('');
   const [novaTaxaBairro, setNovaTaxaBairro] = useState('');
+
+  const [couriers, setCouriers] = useState<Courier[]>([]);
+  const [novoEntregadorNome, setNovoEntregadorNome] = useState('');
+  const [novoEntregadorFone, setNovoEntregadorFone] = useState('');
+  const [savingCourier, setSavingCourier] = useState(false);
+
+  useEffect(() => {
+    api.getCouriers().then(setCouriers).catch(() => {});
+  }, []);
+
+  const handleAddCourier = async () => {
+    if (!novoEntregadorNome.trim() || novoEntregadorFone.replace(/\D/g, '').length < 10) {
+      alert('Informe o nome e o WhatsApp com DDD do entregador.');
+      return;
+    }
+    try {
+      setSavingCourier(true);
+      const created = await api.createCourier(novoEntregadorNome.trim(), novoEntregadorFone.trim());
+      setCouriers((prev) => [...prev, created]);
+      setNovoEntregadorNome('');
+      setNovoEntregadorFone('');
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao cadastrar entregador');
+    } finally {
+      setSavingCourier(false);
+    }
+  };
+
+  const handleRemoveCourier = async (id: string) => {
+    try {
+      await api.deleteCourier(id);
+      setCouriers((prev) => prev.filter((c) => c.id !== id));
+    } catch {
+      alert('Erro ao remover entregador');
+    }
+  };
 
   useEffect(() => {
     if (settings) {
@@ -578,6 +615,68 @@ export const SettingsAndBot: React.FC<SettingsAndBotProps> = ({
               )}
             </div>
           )}
+
+          <div className="bg-white rounded-3xl p-6 border border-warmborder shadow-sm space-y-4">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-chocolate-800 flex items-center space-x-1.5">
+              <Truck className="w-4 h-4 text-caramel-600" />
+              <span>Entregadores (Link Mágico)</span>
+            </h3>
+            <p className="text-[11px] text-stone-500">
+              Cadastre seus entregadores para enviar o link da entrega no WhatsApp com 1 clique.
+            </p>
+            <div className="space-y-2">
+              <input
+                type="text"
+                placeholder="Nome do entregador (ex: João Motoboy)"
+                value={novoEntregadorNome}
+                onChange={(e) => setNovoEntregadorNome(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl text-xs border border-stone-200"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder="WhatsApp com DDD"
+                  value={novoEntregadorFone}
+                  onChange={(e) => setNovoEntregadorFone(e.target.value)}
+                  className="flex-1 px-3 py-2 rounded-xl text-xs border border-stone-200"
+                />
+                <button
+                  type="button"
+                  disabled={savingCourier}
+                  onClick={handleAddCourier}
+                  className="px-3 py-2 rounded-xl bg-caramel-600 hover:bg-caramel-700 text-white text-xs font-bold flex items-center space-x-1 shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Add</span>
+                </button>
+              </div>
+            </div>
+            {couriers.length > 0 ? (
+              <div className="space-y-1.5 pt-1">
+                {couriers.map((c) => (
+                  <div
+                    key={c.id}
+                    className="flex items-center justify-between px-3 py-2 rounded-xl bg-stone-50 border border-stone-200 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-bold text-chocolate-900 truncate">{c.nome}</p>
+                      <p className="text-[11px] text-stone-500 font-mono">{formatPhone(c.telefone)}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveCourier(c.id)}
+                      className="p-1.5 text-stone-400 hover:text-rose-600 rounded-lg hover:bg-rose-50"
+                      title="Remover entregador"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px] text-stone-400 italic">Nenhum entregador cadastrado ainda.</p>
+            )}
+          </div>
 
           <div className="bg-white rounded-3xl p-6 border border-warmborder shadow-sm space-y-4">
             <h3 className="text-xs font-bold uppercase tracking-wider text-chocolate-800 flex items-center space-x-1.5">

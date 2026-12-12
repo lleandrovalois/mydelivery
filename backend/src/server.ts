@@ -16,6 +16,8 @@ import productRoutes from './routes/productRoutes.js';
 import clientRoutes from './routes/clientRoutes.js';
 import settingsRoutes from './routes/settingsRoutes.js';
 import statsRoutes from './routes/statsRoutes.js';
+import courierRoutes from './routes/courierRoutes.js';
+import deliveryRoutes from './routes/deliveryRoutes.js';
 
 dotenv.config();
 
@@ -68,6 +70,9 @@ app.post('/api/auth/logout', handleAdminLogout);
 // Rotas do Bot (autenticadas via header x-api-key)
 app.use('/api/bot', botRoutes);
 
+// Rotas Públicas do Entregador (autenticadas via deliveryToken único por pedido)
+app.use('/api/entrega', deliveryRoutes);
+
 // Endpoint SSE em Tempo Real (PROTEGIDO por login admin)
 app.get('/api/events', requireAdminAuth, (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -101,6 +106,7 @@ app.use('/api/produtos', requireAdminAuth, productRoutes);
 app.use('/api/clientes', requireAdminAuth, clientRoutes);
 app.use('/api/configuracoes', requireAdminAuth, settingsRoutes);
 app.use('/api/estatisticas', requireAdminAuth, statsRoutes);
+app.use('/api/entregadores', requireAdminAuth, courierRoutes);
 
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   console.error('[API] Erro não tratado:', err?.message || err);

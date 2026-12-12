@@ -282,4 +282,36 @@ export const evolutionService = {
       return { sent: false, reason: 'network_error' };
     }
   },
+
+  async sendDirectMessage(rawPhone: string, text: string): Promise<{ sent: boolean; reason?: string }> {
+    try {
+      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+      const evoUrl = (process.env.EVOLUTION_API_URL || settings?.evolutionApiUrl || '').trim();
+      const evoKey = (process.env.EVOLUTION_API_KEY || settings?.evolutionApiKey || '').trim();
+      const instance = (settings?.evolutionInstance || 'doceria-bot').trim();
+
+      if (!evoUrl || !evoKey || !instance) {
+        return { sent: false, reason: 'evolution_not_configured' };
+      }
+
+      const phone = formatWhatsAppPhone(rawPhone);
+      if (phone.length < 10) {
+        return { sent: false, reason: 'invalid_phone' };
+      }
+
+      const result = await sendTextMessage(evoUrl, evoKey, instance, phone, text);
+      if (!result.ok) {
+        console.error(
+          `[Evolution API] Falha HTTP ${result.status} ao enviar mensagem direta para ${phone}: ${(result.errBody || '').slice(0, 200)}`
+        );
+        return { sent: false, reason: `http_${result.status}` };
+      }
+
+      console.log(`[Evolution API] Mensagem direta enviada para ${phone}`);
+      return { sent: true };
+    } catch (error: any) {
+      console.error('[Evolution API] Falha ao enviar mensagem direta:', error?.message || error);
+      return { sent: false, reason: 'network_error' };
+    }
+  },
 };

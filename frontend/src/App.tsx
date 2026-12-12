@@ -9,6 +9,7 @@ import { SettingsAndBot } from './components/SettingsAndBot.tsx';
 import { OrderModal } from './components/OrderModal.tsx';
 import { KitchenTicketModal } from './components/KitchenTicketModal.tsx';
 import { NewOrderModal } from './components/NewOrderModal.tsx';
+import { DeliveryDriverPage } from './components/DeliveryDriverPage.tsx';
 import {
   Order,
   OrderStatus,
@@ -22,6 +23,15 @@ import { audioAlert } from './services/audioAlert.ts';
 import { Bot, X, WifiOff, QrCode, Image as ImageIcon, XCircle, PauseCircle, PlayCircle, AlertTriangle, CheckCircle2 } from 'lucide-react';
 
 export function App() {
+  const deliveryMatch =
+    typeof window !== 'undefined' ? window.location.pathname.match(/^\/entrega\/([a-zA-Z0-9_-]+)\/?$/) : null;
+  if (deliveryMatch && deliveryMatch[1]) {
+    return <DeliveryDriverPage token={deliveryMatch[1]} />;
+  }
+  return <AdminApp />;
+}
+
+function AdminApp() {
   const [authStatus, setAuthStatus] = useState<'checking' | 'authenticated' | 'unauthenticated'>('checking');
   const [branding, setBranding] = useState<PublicBranding>({
     nomeLoja: 'Gestão de Delivery',
@@ -59,6 +69,19 @@ export function App() {
     legenda?: string | null;
   } | null>(null);
   const [cancelledToast, setCancelledToast] = useState<{ numero: string; clienteNome: string; motivo?: string | null } | null>(null);
+  const [incidentToast, setIncidentToast] = useState<{
+    id: string;
+    numero: string;
+    clienteNome: string;
+    entregadorNome: string;
+    motivo: string;
+    observacao?: string | null;
+  } | null>(null);
+  const [deliveredToast, setDeliveredToast] = useState<{
+    numero: string;
+    clienteNome: string;
+    entregadorNome: string;
+  } | null>(null);
 
   const nomeLoja = settings?.nomeLoja || branding.nomeLoja;
   const subtituloLoja = settings?.subtituloLoja || branding.subtituloLoja;
@@ -191,6 +214,27 @@ export function App() {
             audioAlert.playNewOrderChime();
             setCancelledToast(info);
             setTimeout(() => setCancelledToast(null), 12000);
+          } catch (err) {
+            console.error(err);
+          }
+        });
+
+        eventSource.addEventListener('DELIVERY_INCIDENT', (e) => {
+          try {
+            const info = JSON.parse(e.data);
+            audioAlert.playNewOrderChime();
+            setIncidentToast(info);
+          } catch (err) {
+            console.error(err);
+          }
+        });
+
+        eventSource.addEventListener('DELIVERY_COMPLETED', (e) => {
+          try {
+            const info = JSON.parse(e.data);
+            audioAlert.playNewOrderChime();
+            setDeliveredToast(info);
+            setTimeout(() => setDeliveredToast(null), 10000);
           } catch (err) {
             console.error(err);
           }
@@ -452,6 +496,11 @@ export function App() {
           onUpdateStatus={handleUpdateStatus}
           onUpdatePayment={handleUpdatePayment}
           onUpdateOrder={handleUpdateOrder}
+          onOrderMutated={(updated) => {
+            setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
+            setSelectedOrder(updated);
+            api.getStats(statsPeriodo).then(setStats).catch(() => {});
+          }}
           onDeleteOrder={handleDeleteOrder}
           onOpenTicket={(ord) => {
             setSelectedOrder(null);
@@ -515,6 +564,71 @@ export function App() {
                   Ver Pedido
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {incidentToast && (
+        <div className="fixed top-20 left-6 z-50 no-print">
+          <div className="bg-rose-900 text-white p-4 rounded-2xl shadow-2xl border-2 border-rose-400 max-w-sm flex items-start space-x-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-rose-200">
+                  Ocorrência na Entrega!
+                </span>
+                <button onClick={() => setIncidentToast(null)} className="text-rose-300 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="font-extrabold text-sm mt-0.5">
+                {incidentToast.numero} - {incidentToast.clienteNome}
+              </p>
+              <p className="text-xs text-rose-100 mt-0.5 font-semibold">
+                {incidentToast.entregadorNome}: {incidentToast.motivo}
+              </p>
+              {incidentToast.observacao && (
+                <p className="text-[11px] text-rose-200 mt-0.5">{incidentToast.observacao}</p>
+              )}
+              <button
+                onClick={() => {
+                  const found = orders.find((o) => o.id === incidentToast.id);
+                  if (found) setSelectedOrder(found);
+                  setIncidentToast(null);
+                }}
+                className="mt-2.5 px-3 py-1 bg-white text-rose-900 text-[11px] font-extrabold rounded-lg hover:bg-rose-50"
+              >
+                Abrir Pedido e Decidir Ação
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deliveredToast && (
+        <div className="fixed bottom-24 right-6 z-50 no-print">
+          <div className="bg-emerald-900 text-white p-4 rounded-2xl shadow-2xl border-2 border-emerald-400 max-w-sm flex items-start space-x-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5" />
+            </div>
+            <div className="flex-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-200">
+                  Entrega Concluída!
+                </span>
+                <button onClick={() => setDeliveredToast(null)} className="text-emerald-300 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="font-bold text-sm mt-0.5">
+                {deliveredToast.numero} - {deliveredToast.clienteNome}
+              </p>
+              <p className="text-xs text-emerald-100 mt-0.5">
+                Confirmada por {deliveredToast.entregadorNome}. Cliente avisado no WhatsApp!
+              </p>
             </div>
           </div>
         </div>

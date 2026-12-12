@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Request, Response } from 'express';
 import { prisma } from '../db.js';
 import { sseService } from '../services/sseService.js';
@@ -7,6 +8,7 @@ import {
   cleanAddressText,
   computeDeposit,
   createOrderWithUniqueNumber,
+  formatBRL,
   isValidDeliveryAddress,
   recordClientAddress,
 } from '../utils/orderHelpers.js';
@@ -31,6 +33,7 @@ const ORDER_INCLUDE = {
       },
     },
   },
+  entregador: true,
   itens: {
     include: { produto: true },
   },
@@ -380,6 +383,177 @@ export const ordersController = {
     } catch (error) {
       console.error('Erro ao atualizar pagamento:', error);
       return res.status(500).json({ error: 'Erro ao atualizar pagamento' });
+    }
+  },
+
+  async despacharEntrega(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const { entregadorId, telefoneEntregador, enviarWhatsApp = true } = req.body || {};
+
+      const existing = await prisma.order.findUnique({
+        where: { id },
+        include: ORDER_INCLUDE,
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Pedido não encontrado' });
+      }
+      if (existing.status === 'CANCELADO' || existing.status === 'CONCLUIDO') {
+        return res.status(400).json({ error: 'Este pedido já foi concluído ou cancelado.' });
+      }
+
+      let courier = null as { id: string; nome: string; telefone: string } | null;
+      if (entregadorId) {
+        courier = await prisma.courier.findUnique({ where: { id: String(entregadorId) } });
+      }
+
+      const token =
+        existing.deliveryToken && existing.deliveryTokenExp && new Date(existing.deliveryTokenExp) > new Date()
+          ? existing.deliveryToken
+          : crypto.randomBytes(16).toString('hex');
+      const tokenExp = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
+      const statusMudouParaEntrega = existing.status !== 'PRONTO_ENTREGA';
+      const atualizado = await prisma.order.update({
+        where: { id },
+        data: {
+          status: 'PRONTO_ENTREGA',
+          entregadorId: courier ? courier.id : existing.entregadorId,
+          deliveryToken: token,
+          deliveryTokenExp: tokenExp,
+          despachadoEm: new Date(),
+        },
+        include: ORDER_INCLUDE,
+      });
+
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+
+      // Se mudou o status para PRONTO_ENTREGA agora, avisa o cliente (como já ocorre no Kanban)
+      if (statusMudouParaEntrega) {
+        evolutionService.notifyOrderStatus(id, 'PRONTO_ENTREGA').catch((err) =>
+          console.error('Erro ao notificar cliente no despacho:', err)
+        );
+      }
+
+      const publicBase = (process.env.CORS_ORIGIN || 'https://delivery.klynner.com.br')
+        .split(',')[0]
+        .trim()
+        .replace(/\/$/, '');
+      const deliveryLink = `${publicBase}/entrega/${token}`;
+
+      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+      const nomeLoja = settings?.nomeLoja || 'Nossa Loja';
+      const endereco = atualizado.enderecoEntrega || atualizado.cliente.endereco || 'Endereço não informado';
+      const valorACobrar =
+        atualizado.statusPagamento === 'PAGO_INTEGRAL'
+          ? 0
+          : atualizado.statusPagamento === 'SINAL_PAGO'
+          ? Math.max(0, Math.round((atualizado.total - atualizado.valorSinal) * 100) / 100)
+          : atualizado.total;
+
+      const phoneDest = String(courier?.telefone || telefoneEntregador || '').replace(/\D/g, '');
+      let whatsappEnviado = false;
+      let whatsappMotivo: string | undefined;
+
+      if (enviarWhatsApp && phoneDest.length >= 10) {
+        const msgEntregador =
+          `🛵 *Nova Entrega — ${nomeLoja}*\n\n` +
+          `📦 *Pedido:* ${atualizado.numero}\n` +
+          `👤 *Cliente:* ${atualizado.cliente.nome}\n` +
+          `📍 *Endereço:* ${endereco}\n` +
+          `💰 *Cobrança na entrega:* ${
+            valorACobrar <= 0
+              ? '✅ *100% PAGO* (não cobrar nada)'
+              : `⚠️ *Cobrar ${formatBRL(valorACobrar)}* (${atualizado.formaPagamento})`
+          }\n\n` +
+          `👉 *Abra o link abaixo para ver o mapa, confirmar a entrega ou avisar a loja sobre qualquer imprevisto:*\n` +
+          `${deliveryLink}`;
+
+        const resWa = await evolutionService.sendDirectMessage(phoneDest, msgEntregador);
+        whatsappEnviado = resWa.sent;
+        whatsappMotivo = resWa.reason;
+      }
+
+      return res.json({
+        pedido: atualizado,
+        deliveryLink,
+        whatsappEnviado,
+        whatsappMotivo,
+      });
+    } catch (error) {
+      console.error('Erro ao despachar entrega:', error);
+      return res.status(500).json({ error: 'Erro ao despachar entrega' });
+    }
+  },
+
+  async notificarOcorrenciaCliente(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const customMsg = String(req.body?.mensagem || '').trim();
+
+      const order = await prisma.order.findUnique({
+        where: { id },
+        include: ORDER_INCLUDE,
+      });
+      if (!order) {
+        return res.status(404).json({ error: 'Pedido não encontrado' });
+      }
+      if (!order.cliente?.telefone) {
+        return res.status(400).json({ error: 'Cliente sem telefone cadastrado.' });
+      }
+
+      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+      const nomeLoja = settings?.nomeLoja || 'Nossa Loja';
+
+      const textoFinal =
+        customMsg ||
+        `Olá, *${order.cliente.nome}*! Aqui é da *${nomeLoja}* sobre a entrega do seu pedido *${order.numero}*.\n\n` +
+          `Nosso entregador nos avisou sobre um imprevisto: *${order.ocorrenciaMotivo || 'dificuldade na entrega'}*` +
+          `${order.ocorrenciaObs ? ` (${order.ocorrenciaObs})` : ''}.\n\n` +
+          `Por favor, pode nos responder por aqui para combinarmos rapidinho?`;
+
+      const waRes = await evolutionService.sendDirectMessage(order.cliente.telefone, textoFinal);
+      if (!waRes.sent) {
+        return res.status(502).json({ error: `Falha ao enviar WhatsApp (${waRes.reason || 'erro'})` });
+      }
+
+      const agoraBr = new Intl.DateTimeFormat('pt-BR', {
+        timeZone: 'America/Sao_Paulo',
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      }).format(new Date());
+      const nota = `[Loja avisou cliente sobre ocorrência via WhatsApp em ${agoraBr}]`;
+      const atualizado = await prisma.order.update({
+        where: { id },
+        data: {
+          observacoesGerais: order.observacoesGerais ? `${order.observacoesGerais}\n${nota}` : nota,
+        },
+        include: ORDER_INCLUDE,
+      });
+
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+      return res.json({ success: true, sent: true, pedido: atualizado });
+    } catch (error) {
+      console.error('Erro ao notificar cliente sobre ocorrência:', error);
+      return res.status(500).json({ error: 'Erro ao enviar aviso ao cliente' });
+    }
+  },
+
+  async resolverOcorrencia(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const atualizado = await prisma.order.update({
+        where: { id },
+        data: { ocorrenciaResolvida: true },
+        include: ORDER_INCLUDE,
+      });
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+      return res.json(atualizado);
+    } catch (error) {
+      console.error('Erro ao resolver ocorrência:', error);
+      return res.status(500).json({ error: 'Erro ao marcar ocorrência como resolvida' });
     }
   },
 

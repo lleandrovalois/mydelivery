@@ -11,9 +11,16 @@ import {
   Calendar,
   Edit2,
   Save,
+  AlertTriangle,
+  Send,
+  Copy,
+  Check,
+  ExternalLink,
+  CheckCircle2,
 } from 'lucide-react';
-import { Order, OrderStatus, PaymentStatus } from '../types/index.ts';
+import { Courier, Order, OrderStatus, PaymentStatus } from '../types/index.ts';
 import {
+  api,
   buildWhatsAppUrl,
   formatCurrency,
   formatDateTime,
@@ -30,6 +37,7 @@ interface OrderModalProps {
   onUpdateStatus: (orderId: string, status: OrderStatus) => void;
   onUpdatePayment: (orderId: string, statusPagamento: PaymentStatus, formaPagamento?: string) => void;
   onUpdateOrder: (orderId: string, data: any) => Promise<void>;
+  onOrderMutated?: (updated: Order) => void;
   onDeleteOrder: (orderId: string) => void;
   onOpenTicket: (order: Order) => void;
 }
@@ -43,6 +51,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   onUpdateStatus,
   onUpdatePayment,
   onUpdateOrder,
+  onOrderMutated,
   onDeleteOrder,
   onOpenTicket,
 }) => {
@@ -57,6 +66,21 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const [editEndereco, setEditEndereco] = useState('');
   const [editObs, setEditObs] = useState('');
 
+  const [couriers, setCouriers] = useState<Courier[]>([]);
+  const [selectedCourierId, setSelectedCourierId] = useState<string>('');
+  const [manualCourierPhone, setManualCourierPhone] = useState<string>('');
+  const [dispatching, setDispatching] = useState(false);
+  const [dispatchFeedback, setDispatchFeedback] = useState<string | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+
+  const [incidentMsg, setIncidentMsg] = useState('');
+  const [sendingIncidentMsg, setSendingIncidentMsg] = useState(false);
+  const [incidentFeedback, setIncidentFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.getCouriers().then((list) => setCouriers(list.filter((c) => c.ativo))).catch(() => {});
+  }, []);
+
   useEffect(() => {
     if (order) {
       setEditTipoEntrega(order.tipoEntrega);
@@ -65,15 +89,89 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       setEditFormaPagamento(order.formaPagamento);
       setEditEndereco(order.enderecoEntrega || order.cliente.endereco || '');
       setEditObs(order.observacoesGerais || '');
+      setSelectedCourierId(order.entregadorId || '');
+      setManualCourierPhone('');
+      setDispatchFeedback(null);
+      setIncidentFeedback(null);
       setEditing(false);
       setConfirmDelete(false);
+      if (order.ocorrenciaMotivo) {
+        setIncidentMsg(
+          `Olá, *${order.cliente.nome}*! Aqui é da *${nomeLoja}* sobre a entrega do seu pedido *${order.numero}*.\n\n` +
+            `Nosso entregador nos avisou sobre um imprevisto: *${order.ocorrenciaMotivo}*` +
+            `${order.ocorrenciaObs ? ` (${order.ocorrenciaObs})` : ''}.\n\n` +
+            `Pode nos responder por aqui para combinarmos rapidinho?`
+        );
+      } else {
+        setIncidentMsg('');
+      }
     }
-  }, [order?.id]);
+  }, [order?.id, order?.ocorrenciaMotivo, order?.ocorrenciaObs, nomeLoja]);
 
   if (!order) return null;
 
   const orderDeliveryAddress = order.enderecoEntrega || order.cliente.endereco || '';
   const recentAddresses = (order.cliente.enderecos || []).map((a) => a.endereco).filter(Boolean);
+  const activeIncident = Boolean(order.ocorrenciaMotivo && !order.ocorrenciaResolvida && order.status !== 'CONCLUIDO');
+  const currentMagicLink = order.deliveryToken
+    ? `${window.location.origin}/entrega/${order.deliveryToken}`
+    : '';
+
+  const handleDispatch = async (enviarWhatsApp: boolean) => {
+    try {
+      setDispatching(true);
+      setDispatchFeedback(null);
+      const res = await api.dispatchOrder(order.id, {
+        entregadorId: selectedCourierId || undefined,
+        telefoneEntregador: !selectedCourierId ? manualCourierPhone || undefined : undefined,
+        enviarWhatsApp,
+      });
+      if (onOrderMutated) onOrderMutated(res.pedido);
+      if (enviarWhatsApp) {
+        setDispatchFeedback(
+          res.whatsappEnviado
+            ? 'Link mágico enviado no WhatsApp do entregador com sucesso!'
+            : 'Link gerado! (Informe um entregador/WhatsApp para envio automático ou copie o link abaixo.)'
+        );
+      } else {
+        setDispatchFeedback('Link mágico de entrega gerado! Copie e envie ao entregador.');
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao despachar pedido');
+    } finally {
+      setDispatching(false);
+    }
+  };
+
+  const handleCopyLink = () => {
+    if (!currentMagicLink) return;
+    navigator.clipboard.writeText(currentMagicLink);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2500);
+  };
+
+  const handleNotifyIncidentCustomer = async () => {
+    try {
+      setSendingIncidentMsg(true);
+      setIncidentFeedback(null);
+      const res = await api.notifyOrderIncidentCustomer(order.id, incidentMsg);
+      if (onOrderMutated) onOrderMutated(res.pedido);
+      setIncidentFeedback('Aviso enviado ao cliente no WhatsApp com sucesso!');
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao enviar aviso ao cliente');
+    } finally {
+      setSendingIncidentMsg(false);
+    }
+  };
+
+  const handleResolveIncident = async () => {
+    try {
+      const updated = await api.resolveOrderIncident(order.id);
+      if (onOrderMutated) onOrderMutated(updated);
+    } catch {
+      alert('Erro ao marcar ocorrência como resolvida');
+    }
+  };
 
   const handleOpenWhatsApp = () => {
     const msg =
@@ -134,6 +232,76 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         </div>
 
         <div className="p-6 overflow-y-auto space-y-6 flex-1 bg-stone-50/50">
+          {/* Ocorrência reportada pelo entregador (vai primeiro para a loja decidir se avisa o cliente) */}
+          {activeIncident && (
+            <div className="bg-rose-50 border-2 border-rose-300 p-4 rounded-2xl shadow-sm space-y-3">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-rose-700 flex items-center space-x-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>Ocorrência Reportada pelo Entregador</span>
+                  </span>
+                  <p className="font-extrabold text-sm text-rose-950 mt-1">{order.ocorrenciaMotivo}</p>
+                  {order.ocorrenciaObs && (
+                    <p className="text-xs text-rose-900 mt-0.5">{order.ocorrenciaObs}</p>
+                  )}
+                  <p className="text-[11px] text-rose-600 mt-1">
+                    {order.entregador?.nome ? `Entregador: ${order.entregador.nome} • ` : ''}
+                    {order.ocorrenciaEm ? formatDateTime(order.ocorrenciaEm) : ''} — O cliente ainda não foi avisado automaticamente.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleResolveIncident}
+                  className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 text-[11px] font-bold shrink-0"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Resolvida</span>
+                </button>
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-rose-200">
+                <label className="text-[11px] font-bold text-rose-900 block">
+                  Mensagem para avisar o cliente (edite se desejar):
+                </label>
+                <textarea
+                  rows={3}
+                  value={incidentMsg}
+                  onChange={(e) => setIncidentMsg(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl text-xs border border-rose-200 bg-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={sendingIncidentMsg}
+                    onClick={handleNotifyIncidentCustomer}
+                    className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{sendingIncidentMsg ? 'Enviando...' : 'Avisar Cliente via WhatsApp'}</span>
+                  </button>
+                  {order.entregador?.telefone && (
+                    <a
+                      href={buildWhatsAppUrl(
+                        order.entregador.telefone,
+                        `Oi ${order.entregador.nome}, vi sua ocorrência no pedido ${order.numero}.`
+                      )}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white border border-rose-200 text-rose-800 hover:bg-rose-100 text-xs font-bold"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>Falar com Entregador</span>
+                    </a>
+                  )}
+                </div>
+                {incidentFeedback && (
+                  <p className="text-xs font-bold text-emerald-700">{incidentFeedback}</p>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Status Kanban */}
           <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm">
             <label className="text-xs font-bold uppercase tracking-wider text-stone-400 block mb-2">
@@ -320,6 +488,98 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               )}
             </div>
           </div>
+
+          {/* Despacho & Link Mágico do Entregador */}
+          {order.tipoEntrega === 'ENTREGA' && order.status !== 'CONCLUIDO' && order.status !== 'CANCELADO' && (
+            <div className="bg-white p-4 rounded-2xl border border-purple-200 shadow-sm space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-purple-800 flex items-center space-x-1.5">
+                  <Truck className="w-4 h-4 text-purple-600" />
+                  <span>Despacho & Link do Entregador</span>
+                </span>
+                {order.entregador?.nome && (
+                  <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800">
+                    {order.entregador.nome}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <select
+                  value={selectedCourierId}
+                  onChange={(e) => setSelectedCourierId(e.target.value)}
+                  className="px-3 py-2 rounded-xl text-xs border border-stone-200 bg-stone-50"
+                >
+                  <option value="">Selecionar entregador cadastrado...</option>
+                  {couriers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.nome} ({formatPhone(c.telefone)})
+                    </option>
+                  ))}
+                </select>
+
+                {!selectedCourierId && (
+                  <input
+                    type="text"
+                    placeholder="Ou WhatsApp avulso (DDD + número)"
+                    value={manualCourierPhone}
+                    onChange={(e) => setManualCourierPhone(e.target.value)}
+                    className="px-3 py-2 rounded-xl text-xs border border-stone-200"
+                  />
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={dispatching}
+                  onClick={() => handleDispatch(true)}
+                  className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-sm transition-colors"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{dispatching ? 'Despachando...' : 'Despachar e Enviar Link no WhatsApp'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={dispatching}
+                  onClick={() => handleDispatch(false)}
+                  className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-semibold"
+                >
+                  <span>Gerar Link</span>
+                </button>
+              </div>
+
+              {dispatchFeedback && (
+                <p className="text-xs font-semibold text-emerald-700">{dispatchFeedback}</p>
+              )}
+
+              {currentMagicLink && (
+                <div className="flex items-center justify-between gap-2 bg-purple-50/70 border border-purple-200 px-3 py-2 rounded-xl">
+                  <span className="text-[11px] font-mono text-purple-950 truncate">{currentMagicLink}</span>
+                  <div className="flex items-center space-x-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCopyLink}
+                      className="inline-flex items-center space-x-1 px-2 py-1 rounded-lg bg-white border border-purple-200 text-purple-800 hover:bg-purple-100 text-[11px] font-bold"
+                    >
+                      {copiedLink ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedLink ? 'Copiado' : 'Copiar'}</span>
+                    </button>
+                    <a
+                      href={currentMagicLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="p-1.5 rounded-lg bg-white border border-purple-200 text-purple-800 hover:bg-purple-100"
+                      title="Abrir tela do entregador"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Itens */}
           <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-3">

@@ -10,6 +10,7 @@ import {
   User,
   Truck,
   Store,
+  AlertTriangle,
 } from 'lucide-react';
 import { Order } from '../types/index.ts';
 import { buildWhatsAppUrl, formatCurrency, formatDateShort } from '../services/api.ts';
@@ -63,16 +64,25 @@ export const OrderCard: React.FC<OrderCardProps> = ({
 
   const isBot = order.origem === 'WHATSAPP_BOT';
   const isBudget = order.status === 'NOVO_ORCAMENTO';
+  const hasIncident = Boolean(order.ocorrenciaMotivo && !order.ocorrenciaResolvida && order.status !== 'CONCLUIDO');
 
   return (
     <div
       onClick={() => onOpenDetails(order)}
       className={`group relative bg-white rounded-2xl p-4 border transition-all duration-200 cursor-pointer shadow-sm hover:shadow-md ${
-        isBudget && isBot
+        hasIncident
+          ? 'border-rose-400 ring-2 ring-rose-500/30 bg-gradient-to-b from-rose-50/50 to-white'
+          : isBudget && isBot
           ? 'border-emerald-300 ring-2 ring-emerald-400/20 bg-gradient-to-b from-emerald-50/30 to-white'
           : 'border-warmborder hover:border-caramel-300'
       }`}
     >
+      {hasIncident && (
+        <div className="mb-2 px-2.5 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-bold flex items-center space-x-1.5 animate-pulse">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Ocorrência: {order.ocorrenciaMotivo}</span>
+        </div>
+      )}
       <div className="flex items-center justify-between gap-1 mb-2">
         <div className="flex items-center space-x-1.5">
           <span className="font-extrabold text-sm text-chocolate-800 bg-chocolate-50 px-2 py-0.5 rounded-lg border border-chocolate-100">
@@ -125,6 +135,12 @@ export const OrderCard: React.FC<OrderCardProps> = ({
           <p className="text-[11px] text-stone-400 mt-1 flex items-start line-clamp-1">
             <MapPin className="w-3 h-3 mr-1 shrink-0 mt-0.5 text-stone-400" />
             {order.enderecoEntrega || order.cliente.endereco}
+          </p>
+        )}
+        {order.entregador?.nome && (
+          <p className="text-[11px] text-purple-700 font-semibold mt-1 flex items-center">
+            <Truck className="w-3 h-3 mr-1 shrink-0" />
+            Entregador: {order.entregador.nome}
           </p>
         )}
       </div>

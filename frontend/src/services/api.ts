@@ -4,6 +4,8 @@ import {
   PaymentStatus,
   Product,
   Client,
+  Courier,
+  PublicDeliveryInfo,
   StoreSettings,
   PublicBranding,
   DashboardStats,
@@ -264,6 +266,94 @@ export const api = {
       throw new Error(err.error || err.message || 'Falha ao simular pedido');
     }
     return res.json();
+  },
+
+  async getCouriers(): Promise<Courier[]> {
+    const res = await apiFetch(`${API_BASE}/entregadores`);
+    if (!res.ok) throw new Error('Falha ao buscar entregadores');
+    return res.json();
+  },
+
+  async createCourier(nome: string, telefone: string): Promise<Courier> {
+    const res = await apiFetch(`${API_BASE}/entregadores`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nome, telefone }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao cadastrar entregador');
+    return data;
+  },
+
+  async deleteCourier(id: string): Promise<void> {
+    const res = await apiFetch(`${API_BASE}/entregadores/${id}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('Falha ao remover entregador');
+  },
+
+  async dispatchOrder(
+    orderId: string,
+    payload: { entregadorId?: string; telefoneEntregador?: string; enviarWhatsApp?: boolean }
+  ): Promise<{ pedido: Order; deliveryLink: string; whatsappEnviado: boolean; whatsappMotivo?: string }> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${orderId}/despachar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao despachar pedido');
+    return data;
+  },
+
+  async notifyOrderIncidentCustomer(orderId: string, mensagem?: string): Promise<{ success: boolean; pedido: Order }> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${orderId}/ocorrencia/notificar-cliente`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mensagem }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao avisar cliente');
+    return data;
+  },
+
+  async resolveOrderIncident(orderId: string): Promise<Order> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${orderId}/ocorrencia/resolver`, {
+      method: 'PATCH',
+    });
+    if (!res.ok) throw new Error('Falha ao resolver ocorrência');
+    return res.json();
+  },
+
+  async getPublicDelivery(token: string): Promise<PublicDeliveryInfo> {
+    const res = await fetch(`${API_BASE}/entrega/${encodeURIComponent(token)}`, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Link de entrega inválido ou expirado.');
+    return data;
+  },
+
+  async completePublicDelivery(token: string, observacao?: string): Promise<{ success: boolean; mensagem: string }> {
+    const res = await fetch(`${API_BASE}/entrega/${encodeURIComponent(token)}/concluir`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ observacao }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao confirmar entrega');
+    return data;
+  },
+
+  async reportPublicDeliveryIncident(
+    token: string,
+    motivo: string,
+    observacao?: string
+  ): Promise<{ success: boolean; mensagem: string }> {
+    const res = await fetch(`${API_BASE}/entrega/${encodeURIComponent(token)}/ocorrencia`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ motivo, observacao }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao reportar ocorrência');
+    return data;
   },
 };
 

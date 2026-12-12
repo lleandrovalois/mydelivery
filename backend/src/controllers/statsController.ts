@@ -29,6 +29,7 @@ export const statsController = {
               },
             },
           },
+          entregador: true,
           itens: true,
         },
         orderBy: { dataHoraEntrega: 'asc' },

@@ -59,6 +59,52 @@ export type OrderStatus =
 
 export type PaymentStatus = 'PENDENTE' | 'SINAL_PAGO' | 'PAGO_INTEGRAL';
 
+export interface Courier {
+  id: string;
+  nome: string;
+  telefone: string;
+  ativo: boolean;
+  createdAt?: string;
+}
+
+export interface PublicDeliveryInfo {
+  id: string;
+  numero: string;
+  status: OrderStatus;
+  tipoEntrega: 'ENTREGA' | 'RETIRADA';
+  enderecoEntrega: string;
+  dataHoraEntrega: string;
+  total: number;
+  valorSinal: number;
+  statusPagamento: PaymentStatus;
+  formaPagamento: 'PIX' | 'CARTAO' | 'DINHEIRO';
+  valorACobrar: number;
+  observacoesGerais?: string | null;
+  cliente: {
+    nome: string;
+    telefone: string;
+  };
+  entregador?: { nome: string } | null;
+  itens: {
+    nomeProduto: string;
+    unidade: string;
+    quantidade: number;
+    observacao?: string | null;
+  }[];
+  despachadoEm?: string | null;
+  entregueEm?: string | null;
+  ocorrencia?: {
+    motivo: string;
+    observacao?: string | null;
+    em?: string | null;
+    resolvida: boolean;
+  } | null;
+  loja: {
+    nomeLoja: string;
+    telefoneLoja: string;
+  };
+}
+
 export interface Order {
   id: string;
   numero: string;
@@ -76,6 +122,16 @@ export interface Order {
   statusPagamento: PaymentStatus;
   valorSinal: number;
   observacoesGerais?: string | null;
+  entregadorId?: string | null;
+  entregador?: Courier | null;
+  deliveryToken?: string | null;
+  deliveryTokenExp?: string | null;
+  despachadoEm?: string | null;
+  entregueEm?: string | null;
+  ocorrenciaMotivo?: string | null;
+  ocorrenciaObs?: string | null;
+  ocorrenciaEm?: string | null;
+  ocorrenciaResolvida?: boolean;
   itens: OrderItem[];
   createdAt: string;
   updatedAt: string;

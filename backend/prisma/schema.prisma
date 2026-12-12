@@ -46,26 +46,46 @@ model ClientAddress {
   @@index([clienteId, lastUsedAt])
 }
 
+model Courier {
+  id        String   @id @default(cuid())
+  nome      String
+  telefone  String
+  ativo     Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  orders    Order[]
+}
+
 model Order {
-  id                String      @id @default(cuid())
-  numero            String      @unique
-  clienteId         String
-  cliente           Client      @relation(fields: [clienteId], references: [id])
-  status            String      @default("NOVO_ORCAMENTO")
-  origem            String      @default("WHATSAPP_BOT")
-  tipoEntrega       String      @default("ENTREGA")
-  enderecoEntrega   String?
-  dataHoraEntrega   DateTime
-  taxaEntrega       Float       @default(0)
-  subtotal          Float       @default(0)
-  total             Float       @default(0)
-  formaPagamento    String      @default("PIX")
-  statusPagamento   String      @default("PENDENTE")
-  valorSinal        Float       @default(0)
-  observacoesGerais String?
-  createdAt         DateTime    @default(now())
-  updatedAt         DateTime    @updatedAt
-  itens             OrderItem[]
+  id                  String      @id @default(cuid())
+  numero              String      @unique
+  clienteId           String
+  cliente             Client      @relation(fields: [clienteId], references: [id])
+  status              String      @default("NOVO_ORCAMENTO")
+  origem              String      @default("WHATSAPP_BOT")
+  tipoEntrega         String      @default("ENTREGA")
+  enderecoEntrega     String?
+  dataHoraEntrega     DateTime
+  taxaEntrega         Float       @default(0)
+  subtotal            Float       @default(0)
+  total               Float       @default(0)
+  formaPagamento      String      @default("PIX")
+  statusPagamento     String      @default("PENDENTE")
+  valorSinal          Float       @default(0)
+  observacoesGerais   String?
+  entregadorId        String?
+  entregador          Courier?    @relation(fields: [entregadorId], references: [id], onDelete: SetNull)
+  deliveryToken       String?     @unique
+  deliveryTokenExp    DateTime?
+  despachadoEm        DateTime?
+  entregueEm          DateTime?
+  ocorrenciaMotivo    String?
+  ocorrenciaObs       String?
+  ocorrenciaEm        DateTime?
+  ocorrenciaResolvida Boolean     @default(false)
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+  itens               OrderItem[]
 }
 
 model OrderItem {
