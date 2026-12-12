@@ -10,8 +10,8 @@ generator client {
 model Product {
   id          String      @id @default(cuid())
   nome        String
-  categoria   String      // Salgados Fritos, Salgados Assados, Doces Tradicionais, Bolos/Tortas, Kits Festa, Bebidas
-  unidade     String      // Unidade, Cento, Meio Cento, Kg
+  categoria   String
+  unidade     String
   preco       Float
   descricao   String?
   ativo       Boolean     @default(true)
@@ -22,31 +22,45 @@ model Product {
 }
 
 model Client {
-  id          String   @id @default(cuid())
-  nome        String
-  telefone    String   @unique
-  endereco    String?
-  bairro      String?
-  cidade      String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
-  orders      Order[]
+  id             String          @id @default(cuid())
+  nome           String
+  telefone       String          @unique
+  endereco       String?
+  bairro         String?
+  cidade         String?
+  botPausedUntil DateTime?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  orders         Order[]
+  enderecos      ClientAddress[]
+}
+
+model ClientAddress {
+  id         String   @id @default(cuid())
+  clienteId  String
+  cliente    Client   @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  endereco   String
+  lastUsedAt DateTime @default(now())
+  createdAt  DateTime @default(now())
+
+  @@index([clienteId, lastUsedAt])
 }
 
 model Order {
   id                String      @id @default(cuid())
-  numero            String      @unique // #001, #002...
+  numero            String      @unique
   clienteId         String
   cliente           Client      @relation(fields: [clienteId], references: [id])
-  status            String      @default("NOVO_ORCAMENTO") // NOVO_ORCAMENTO, CONFIRMADO, EM_PRODUCAO, PRONTO_ENTREGA, CONCLUIDO, CANCELADO
-  origem            String      @default("WHATSAPP_BOT") // WHATSAPP_BOT, MANUAL
-  tipoEntrega       String      @default("ENTREGA") // ENTREGA, RETIRADA
+  status            String      @default("NOVO_ORCAMENTO")
+  origem            String      @default("WHATSAPP_BOT")
+  tipoEntrega       String      @default("ENTREGA")
+  enderecoEntrega   String?
   dataHoraEntrega   DateTime
   taxaEntrega       Float       @default(0)
   subtotal          Float       @default(0)
   total             Float       @default(0)
-  formaPagamento    String      @default("PIX") // PIX, CARTAO, DINHEIRO
-  statusPagamento   String      @default("PENDENTE") // PENDENTE, SINAL_PAGO, PAGO_INTEGRAL
+  formaPagamento    String      @default("PIX")
+  statusPagamento   String      @default("PENDENTE")
   valorSinal        Float       @default(0)
   observacoesGerais String?
   createdAt         DateTime    @default(now())
@@ -69,15 +83,26 @@ model OrderItem {
 }
 
 model StoreSettings {
-  id                     String   @id @default("default")
-  nomeLoja               String   @default("Doceria & Salgateria Sabor Real")
-  telefoneLoja           String   @default("5511987654321")
-  chavePix               String   @default("contato@saborreal.com.br")
-  taxaEntregaPadrao      Float    @default(10.0)
-  evolutionApiUrl        String?
-  evolutionApiKey        String?
-  evolutionInstance      String?
-  notificarWhatsAppStatus Boolean  @default(true)
-  botApiKey              String   @default("doceria_secret_bot_key_2026")
-  updatedAt              DateTime @updatedAt
+  id                      String   @id @default("default")
+  nomeLoja                String   @default("Minha Loja Delivery")
+  subtituloLoja           String   @default("Gestão de Pedidos & Atendimento WhatsApp")
+  nomeAtendenteBot        String   @default("Ana")
+  telefoneLoja            String   @default("")
+  chavePix                String   @default("")
+  bancoPix                String?
+  taxaEntregaPadrao       Float    @default(12.0)
+  percentualSinal         Float    @default(50.0)
+  taxasPorBairro          String?
+  horarioFuncionamento    String?  @default("Segunda a Sábado, das 08h às 19h")
+  antecedenciaMinimaHoras Int      @default(24)
+  mensagemBoasVindasBot   String?
+  permitirSimulador       Boolean  @default(false)
+  evolutionApiUrl         String?
+  evolutionApiKey         String?
+  evolutionInstance       String?
+  notificarWhatsAppStatus Boolean   @default(true)
+  botPausadoGlobal        Boolean   @default(false)
+  botPausadoAte           DateTime?
+  botApiKey               String    @default("")
+  updatedAt               DateTime  @updatedAt
 }

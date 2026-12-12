@@ -8,36 +8,79 @@ export const statsController = {
       const inicioDoDia = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate(), 0, 0, 0);
       const proximas24h = new Date(agora.getTime() + 24 * 60 * 60 * 1000);
 
-      // Todos os pedidos
+      const periodo = typeof req.query.periodo === 'string' ? req.query.periodo : 'todos';
+      const wherePeriodo: any = {};
+      if (periodo === 'hoje') {
+        wherePeriodo.createdAt = { gte: inicioDoDia };
+      } else if (periodo === '7d') {
+        wherePeriodo.createdAt = { gte: new Date(agora.getTime() - 7 * 24 * 60 * 60 * 1000) };
+      } else if (periodo === '30d') {
+        wherePeriodo.createdAt = { gte: new Date(agora.getTime() - 30 * 24 * 60 * 60 * 1000) };
+      }
+
       const todosPedidos = await prisma.order.findMany({
+        where: wherePeriodo,
         include: {
-          cliente: true,
+          cliente: {
+            include: {
+              enderecos: {
+                orderBy: { lastUsedAt: 'desc' },
+                take: 5,
+              },
+            },
+          },
           itens: true,
         },
         orderBy: { dataHoraEntrega: 'asc' },
       });
 
-      // KPIs
-      const pedidosHoje = todosPedidos.filter(
-        (p) => new Date(p.createdAt) >= inicioDoDia && p.status !== 'CANCELADO'
+      // Pedidos válidos para faturamento: exclui CANCELADO e exclui NOVO_ORCAMENTO sem pagamento
+      const pedidosConfirmadosOuPagos = todosPedidos.filter(
+        (p) => p.status !== 'CANCELADO' && (p.status !== 'NOVO_ORCAMENTO' || p.statusPagamento !== 'PENDENTE')
       );
 
-      const pedidosNaoCancelados = todosPedidos.filter((p) => p.status !== 'CANCELADO');
+      const orcamentosAbertos = todosPedidos.filter(
+        (p) => p.status === 'NOVO_ORCAMENTO' && p.statusPagamento === 'PENDENTE'
+      );
 
-      const faturamentoTotal = pedidosNaoCancelados.reduce((acc, p) => acc + p.total, 0);
-      const faturamentoHoje = pedidosHoje.reduce((acc, p) => acc + p.total, 0);
+      const pedidosHoje = pedidosConfirmadosOuPagos.filter((p) => new Date(p.createdAt) >= inicioDoDia);
+
+      const faturamentoTotal = Math.round(
+        pedidosConfirmadosOuPagos.reduce((acc, p) => acc + p.total, 0) * 100
+      ) / 100;
+      const faturamentoHoje = Math.round(
+        pedidosHoje.reduce((acc, p) => acc + p.total, 0) * 100
+      ) / 100;
+      const valorOrcamentosPendentes = Math.round(
+        orcamentosAbertos.reduce((acc, p) => acc + p.total, 0) * 100
+      ) / 100;
+
+      // Fluxo de caixa real: recebido vs a receber (dos pedidos confirmados)
+      let valorRecebido = 0;
+      let valorAReceber = 0;
+      for (const p of pedidosConfirmadosOuPagos) {
+        if (p.statusPagamento === 'PAGO_INTEGRAL') {
+          valorRecebido += p.total;
+        } else if (p.statusPagamento === 'SINAL_PAGO') {
+          valorRecebido += p.valorSinal;
+          valorAReceber += Math.max(0, p.total - p.valorSinal);
+        } else {
+          valorAReceber += p.total;
+        }
+      }
+      valorRecebido = Math.round(valorRecebido * 100) / 100;
+      valorAReceber = Math.round(valorAReceber * 100) / 100;
 
       const pendentesSinal = todosPedidos.filter(
-        (p) => p.status === 'NOVO_ORCAMENTO' || p.statusPagamento === 'PENDENTE'
+        (p) => p.status !== 'CANCELADO' && (p.status === 'NOVO_ORCAMENTO' || p.statusPagamento === 'PENDENTE')
       ).length;
 
       const emProducao = todosPedidos.filter((p) => p.status === 'EM_PRODUCAO').length;
+      const ticketMedio =
+        pedidosConfirmadosOuPagos.length > 0
+          ? Math.round((faturamentoTotal / pedidosConfirmadosOuPagos.length) * 100) / 100
+          : 0;
 
-      const ticketMedio = pedidosNaoCancelados.length > 0
-        ? faturamentoTotal / pedidosNaoCancelados.length
-        : 0;
-
-      // Status counts
       const contagemStatus = {
         NOVO_ORCAMENTO: todosPedidos.filter((p) => p.status === 'NOVO_ORCAMENTO').length,
         CONFIRMADO: todosPedidos.filter((p) => p.status === 'CONFIRMADO').length,
@@ -47,32 +90,30 @@ export const statsController = {
         CANCELADO: todosPedidos.filter((p) => p.status === 'CANCELADO').length,
       };
 
-      // Origem counts
       const contagemOrigem = {
         WHATSAPP_BOT: todosPedidos.filter((p) => p.origem === 'WHATSAPP_BOT').length,
         MANUAL: todosPedidos.filter((p) => p.origem === 'MANUAL').length,
       };
 
-      // Próximas entregas / retiradas (não concluídas/canceladas)
       const proximasEntregas = todosPedidos
         .filter((p) => p.status !== 'CONCLUIDO' && p.status !== 'CANCELADO')
         .map((p) => {
           const dataEntrega = new Date(p.dataHoraEntrega);
-          const isUrgente24h = dataEntrega >= agora && dataEntrega <= proximas24h;
-          const isAtrasado = dataEntrega < agora;
-
           return {
             ...p,
-            isUrgente24h,
-            isAtrasado,
+            isUrgente24h: dataEntrega >= agora && dataEntrega <= proximas24h,
+            isAtrasado: dataEntrega < agora,
           };
         })
-        .slice(0, 8); // Top 8 próximas
+        .slice(0, 8);
 
       return res.json({
         kpis: {
           faturamentoTotal,
           faturamentoHoje,
+          valorRecebido,
+          valorAReceber,
+          valorOrcamentosPendentes,
           pedidosHoje: pedidosHoje.length,
           pendentesSinal,
           emProducao,

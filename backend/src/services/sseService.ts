@@ -18,13 +18,24 @@ class SSEService {
 
   public broadcast(event: string, data: any) {
     const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    this.clients.forEach((client) => {
+    const deadIds: string[] = [];
+
+    for (const client of this.clients) {
       try {
+        if (client.res.writableEnded || client.res.destroyed) {
+          deadIds.push(client.id);
+          continue;
+        }
         client.res.write(payload);
       } catch (err) {
         console.error(`Erro ao enviar SSE para cliente ${client.id}:`, err);
+        deadIds.push(client.id);
       }
-    });
+    }
+
+    if (deadIds.length > 0) {
+      this.clients = this.clients.filter((c) => !deadIds.includes(c.id));
+    }
   }
 }
 

@@ -2,14 +2,44 @@ import { Request, Response } from 'express';
 import { prisma } from '../db.js';
 import { sseService } from '../services/sseService.js';
 import { evolutionService } from '../services/evolutionService.js';
+import {
+  buildExactPhoneVariants,
+  cleanAddressText,
+  computeDeposit,
+  createOrderWithUniqueNumber,
+  isValidDeliveryAddress,
+  recordClientAddress,
+} from '../utils/orderHelpers.js';
+
+const VALID_STATUS = new Set([
+  'NOVO_ORCAMENTO',
+  'CONFIRMADO',
+  'EM_PRODUCAO',
+  'PRONTO_ENTREGA',
+  'CONCLUIDO',
+  'CANCELADO',
+]);
+
+const VALID_PAYMENT_STATUS = new Set(['PENDENTE', 'SINAL_PAGO', 'PAGO_INTEGRAL']);
+
+const ORDER_INCLUDE = {
+  cliente: {
+    include: {
+      enderecos: {
+        orderBy: { lastUsedAt: 'desc' as const },
+        take: 5,
+      },
+    },
+  },
+  itens: {
+    include: { produto: true },
+  },
+};
 
 export const ordersController = {
-  /**
-   * GET /api/pedidos
-   */
   async listar(req: Request, res: Response) {
     try {
-      const { status, origem, search } = req.query;
+      const { status, origem, search, limit, offset } = req.query;
 
       const whereClause: any = {};
       if (status && typeof status === 'string') {
@@ -26,17 +56,15 @@ export const ordersController = {
         ];
       }
 
+      const take = limit ? Math.min(500, Math.max(1, Number(limit) || 200)) : 200;
+      const skip = offset ? Math.max(0, Number(offset) || 0) : 0;
+
       const pedidos = await prisma.order.findMany({
         where: whereClause,
         orderBy: { dataHoraEntrega: 'asc' },
-        include: {
-          cliente: true,
-          itens: {
-            include: {
-              produto: true,
-            },
-          },
-        },
+        take,
+        skip,
+        include: ORDER_INCLUDE,
       });
 
       return res.json(pedidos);
@@ -46,28 +74,15 @@ export const ordersController = {
     }
   },
 
-  /**
-   * GET /api/pedidos/:id
-   */
   async obterPorId(req: Request, res: Response) {
     try {
       const { id } = req.params;
       const pedido = await prisma.order.findUnique({
         where: { id },
-        include: {
-          cliente: true,
-          itens: {
-            include: {
-              produto: true,
-            },
-          },
-        },
+        include: ORDER_INCLUDE,
       });
 
-      if (!pedido) {
-        return res.status(404).json({ error: 'Pedido não encontrado' });
-      }
-
+      if (!pedido) return res.status(404).json({ error: 'Pedido não encontrado' });
       return res.json(pedido);
     } catch (error) {
       console.error('Erro ao obter pedido:', error);
@@ -75,9 +90,6 @@ export const ordersController = {
     }
   },
 
-  /**
-   * POST /api/pedidos (Criação Manual pelo Painel)
-   */
   async criarManual(req: Request, res: Response) {
     try {
       const {
@@ -94,46 +106,57 @@ export const ordersController = {
       if (!cliente || !cliente.nome || !cliente.telefone) {
         return res.status(400).json({ error: 'Nome e telefone do cliente são obrigatórios' });
       }
+      if (!Array.isArray(itens) || itens.length === 0) {
+        return res.status(400).json({ error: 'Adicione ao menos um item ao pedido' });
+      }
 
-      const cleanPhone = cliente.telefone.replace(/\D/g, '');
+      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+      const cleanPhone = String(cliente.telefone).replace(/\D/g, '');
+      const phoneVariants = buildExactPhoneVariants(cleanPhone);
 
-      // Upsert cliente
       let clientRecord = await prisma.client.findFirst({
-        where: {
-          OR: [
-            { telefone: cleanPhone },
-            { telefone: cleanPhone.startsWith('55') ? cleanPhone.slice(2) : cleanPhone },
-          ],
-        },
+        where: { telefone: { in: phoneVariants } },
       });
+
+      const enderecoInformado = cleanAddressText(cliente.endereco);
+      const isEntrega = String(tipoEntrega || 'ENTREGA').toUpperCase() !== 'RETIRADA';
 
       if (clientRecord) {
         clientRecord = await prisma.client.update({
           where: { id: clientRecord.id },
           data: {
-            nome: cliente.nome,
-            endereco: cliente.endereco || clientRecord.endereco,
+            nome: String(cliente.nome).trim(),
           },
         });
       } else {
         clientRecord = await prisma.client.create({
           data: {
-            nome: cliente.nome,
+            nome: String(cliente.nome).trim(),
             telefone: cleanPhone,
-            endereco: cliente.endereco || null,
+            endereco: isEntrega && isValidDeliveryAddress(enderecoInformado) ? enderecoInformado : null,
           },
         });
       }
 
-      // Montar itens e totais
+      let enderecoFinalPedido: string | null = null;
+      if (isEntrega) {
+        if (isValidDeliveryAddress(enderecoInformado)) {
+          enderecoFinalPedido = await recordClientAddress(clientRecord.id, enderecoInformado);
+        } else if (isValidDeliveryAddress(clientRecord.endereco)) {
+          enderecoFinalPedido = cleanAddressText(clientRecord.endereco);
+        }
+      }
+
       let subtotalCalculado = 0;
       const orderItemsData: any[] = [];
 
       for (const item of itens) {
-        const qtd = Number(item.quantidade) || 1;
-        const precoUnit = Number(item.precoUnitario) || 0;
-        const itemSubtotal = qtd * precoUnit;
-        subtotalCalculado += itemSubtotal;
+        const rawQtd = Number(item.quantidade);
+        const qtd = Number.isFinite(rawQtd) && rawQtd > 0 ? rawQtd : 1;
+        const rawPreco = Number(item.precoUnitario);
+        const precoUnit = Number.isFinite(rawPreco) && rawPreco >= 0 ? rawPreco : 0;
+        const itemSubtotal = Math.round(qtd * precoUnit * 100) / 100;
+        subtotalCalculado = Math.round((subtotalCalculado + itemSubtotal) * 100) / 100;
 
         orderItemsData.push({
           produtoId: item.produtoId || null,
@@ -146,44 +169,35 @@ export const ordersController = {
         });
       }
 
-      const taxa = Number(taxaEntrega) || 0;
-      const totalCalculado = subtotalCalculado + taxa;
-      const valorSinal = Math.round((totalCalculado * 0.5) * 100) / 100;
+      const rawTaxa = Number(taxaEntrega);
+      const taxa = tipoEntrega === 'RETIRADA' ? 0 : Number.isFinite(rawTaxa) && rawTaxa >= 0 ? rawTaxa : 0;
+      const totalCalculado = Math.round((subtotalCalculado + taxa) * 100) / 100;
+      const valorSinal = computeDeposit(totalCalculado, settings?.percentualSinal);
 
-      const totalExistentes = await prisma.order.count();
-      const numero = `#${String(totalExistentes + 1).padStart(3, '0')}`;
-
-      const novoPedido = await prisma.order.create({
-        data: {
-          numero,
-          clienteId: clientRecord.id,
-          status: 'CONFIRMADO', // Pedido manual criado no balcão já entra como confirmado
-          origem: 'MANUAL',
-          tipoEntrega,
-          dataHoraEntrega: new Date(dataHoraEntrega || Date.now()),
-          taxaEntrega: taxa,
-          subtotal: subtotalCalculado,
-          total: totalCalculado,
-          formaPagamento,
-          statusPagamento,
-          valorSinal,
-          observacoesGerais,
-          itens: {
-            create: orderItemsData,
+      const novoPedido = await createOrderWithUniqueNumber((numero) =>
+        prisma.order.create({
+          data: {
+            numero,
+            clienteId: clientRecord.id,
+            status: 'CONFIRMADO',
+            origem: 'MANUAL',
+            tipoEntrega,
+            enderecoEntrega: enderecoFinalPedido,
+            dataHoraEntrega: new Date(dataHoraEntrega || Date.now()),
+            taxaEntrega: taxa,
+            subtotal: subtotalCalculado,
+            total: totalCalculado,
+            formaPagamento,
+            statusPagamento,
+            valorSinal,
+            observacoesGerais,
+            itens: { create: orderItemsData },
           },
-        },
-        include: {
-          cliente: true,
-          itens: {
-            include: {
-              produto: true,
-            },
-          },
-        },
-      });
+          include: ORDER_INCLUDE,
+        })
+      );
 
       sseService.broadcast('NEW_ORDER', novoPedido);
-
       return res.status(201).json(novoPedido);
     } catch (error) {
       console.error('Erro ao criar pedido manual:', error);
@@ -191,39 +205,135 @@ export const ordersController = {
     }
   },
 
-  /**
-   * PATCH /api/pedidos/:id/status
-   */
+  async atualizarPedido(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const {
+        tipoEntrega,
+        dataHoraEntrega,
+        taxaEntrega,
+        formaPagamento,
+        observacoesGerais,
+        enderecoCliente,
+        itens,
+      } = req.body;
+
+      const existing = await prisma.order.findUnique({
+        where: { id },
+        include: { itens: true, cliente: true },
+      });
+      if (!existing) {
+        return res.status(404).json({ error: 'Pedido não encontrado' });
+      }
+
+      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+
+      const nextTipo = tipoEntrega || existing.tipoEntrega;
+      let nextSubtotal = existing.subtotal;
+      let replaceItems: any[] | null = null;
+
+      if (Array.isArray(itens) && itens.length > 0) {
+        nextSubtotal = 0;
+        replaceItems = [];
+        for (const item of itens) {
+          const rawQtd = Number(item.quantidade);
+          const qtd = Number.isFinite(rawQtd) && rawQtd > 0 ? rawQtd : 1;
+          const rawPreco = Number(item.precoUnitario);
+          const precoUnit = Number.isFinite(rawPreco) && rawPreco >= 0 ? rawPreco : 0;
+          const itemSub = Math.round(qtd * precoUnit * 100) / 100;
+          nextSubtotal = Math.round((nextSubtotal + itemSub) * 100) / 100;
+          replaceItems.push({
+            produtoId: item.produtoId || null,
+            nomeProduto: item.nomeProduto || 'Produto',
+            unidade: item.unidade || 'Unidade',
+            precoUnitario: precoUnit,
+            quantidade: qtd,
+            subtotal: itemSub,
+            observacao: item.observacao || null,
+          });
+        }
+      }
+
+      const rawTaxa = taxaEntrega !== undefined ? Number(taxaEntrega) : existing.taxaEntrega;
+      const nextTaxa = nextTipo === 'RETIRADA' ? 0 : Number.isFinite(rawTaxa) && rawTaxa >= 0 ? rawTaxa : 0;
+      const nextTotal = Math.round((nextSubtotal + nextTaxa) * 100) / 100;
+      const nextSinal = computeDeposit(nextTotal, settings?.percentualSinal);
+
+      const updateData: any = {
+        tipoEntrega: nextTipo,
+        taxaEntrega: nextTaxa,
+        subtotal: nextSubtotal,
+        total: nextTotal,
+        valorSinal: nextSinal,
+      };
+
+      if (enderecoCliente !== undefined) {
+        const cleaned = cleanAddressText(enderecoCliente);
+        if (nextTipo === 'RETIRADA') {
+          updateData.enderecoEntrega = null;
+        } else if (isValidDeliveryAddress(cleaned)) {
+          await recordClientAddress(existing.clienteId, cleaned);
+          updateData.enderecoEntrega = cleaned;
+        } else {
+          updateData.enderecoEntrega = cleaned || null;
+        }
+      }
+
+      if (dataHoraEntrega) {
+        const parsedDate = new Date(dataHoraEntrega);
+        if (!isNaN(parsedDate.getTime())) updateData.dataHoraEntrega = parsedDate;
+      }
+      if (formaPagamento) updateData.formaPagamento = formaPagamento;
+      if (observacoesGerais !== undefined) updateData.observacoesGerais = observacoesGerais || null;
+
+      if (replaceItems) {
+        await prisma.orderItem.deleteMany({ where: { pedidoId: id } });
+        updateData.itens = { create: replaceItems };
+      }
+
+      const atualizado = await prisma.order.update({
+        where: { id },
+        data: updateData,
+        include: ORDER_INCLUDE,
+      });
+
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+      return res.json(atualizado);
+    } catch (error) {
+      console.error('Erro ao atualizar pedido:', error);
+      return res.status(500).json({ error: 'Erro ao atualizar pedido' });
+    }
+  },
+
   async atualizarStatus(req: Request, res: Response) {
     try {
       const { id } = req.params;
       const { status } = req.body;
+
+      if (!VALID_STATUS.has(status)) {
+        return res.status(400).json({ error: 'Status inválido' });
+      }
 
       const pedidoValido = await prisma.order.findUnique({ where: { id } });
       if (!pedidoValido) {
         return res.status(404).json({ error: 'Pedido não encontrado' });
       }
 
+      const statusMudou = pedidoValido.status !== status;
+
       const pedidoAtualizado = await prisma.order.update({
         where: { id },
         data: { status },
-        include: {
-          cliente: true,
-          itens: {
-            include: {
-              produto: true,
-            },
-          },
-        },
+        include: ORDER_INCLUDE,
       });
 
-      // Dispara SSE para sincronização da tela
       sseService.broadcast('ORDER_UPDATED', pedidoAtualizado);
 
-      // Dispara notificação WhatsApp em background se habilitado
-      evolutionService.notifyOrderStatus(id, status).catch((err) =>
-        console.error('Erro ao disparar evolução webhook:', err)
-      );
+      if (statusMudou) {
+        evolutionService.notifyOrderStatus(id, status).catch((err) =>
+          console.error('Erro ao disparar notificação Evolution:', err)
+        );
+      }
 
       return res.json(pedidoAtualizado);
     } catch (error) {
@@ -232,32 +342,39 @@ export const ordersController = {
     }
   },
 
-  /**
-   * PATCH /api/pedidos/:id/pagamento
-   */
   async atualizarPagamento(req: Request, res: Response) {
     try {
       const { id } = req.params;
       const { statusPagamento, formaPagamento } = req.body;
 
+      if (statusPagamento && !VALID_PAYMENT_STATUS.has(statusPagamento)) {
+        return res.status(400).json({ error: 'Status de pagamento inválido' });
+      }
+
+      const pedidoAnterior = await prisma.order.findUnique({ where: { id } });
+      if (!pedidoAnterior) {
+        return res.status(404).json({ error: 'Pedido não encontrado' });
+      }
+
       const data: any = {};
       if (statusPagamento) data.statusPagamento = statusPagamento;
       if (formaPagamento) data.formaPagamento = formaPagamento;
 
+      const pagamentoMudou = Boolean(statusPagamento && pedidoAnterior.statusPagamento !== statusPagamento);
+
       const pedidoAtualizado = await prisma.order.update({
         where: { id },
         data,
-        include: {
-          cliente: true,
-          itens: {
-            include: {
-              produto: true,
-            },
-          },
-        },
+        include: ORDER_INCLUDE,
       });
 
       sseService.broadcast('ORDER_UPDATED', pedidoAtualizado);
+
+      if (pagamentoMudou && (statusPagamento === 'SINAL_PAGO' || statusPagamento === 'PAGO_INTEGRAL')) {
+        evolutionService.notifyPaymentStatus(id, statusPagamento).catch((err) =>
+          console.error('Erro ao disparar notificação de pagamento Evolution:', err)
+        );
+      }
 
       return res.json(pedidoAtualizado);
     } catch (error) {
@@ -266,9 +383,6 @@ export const ordersController = {
     }
   },
 
-  /**
-   * DELETE /api/pedidos/:id
-   */
   async excluir(req: Request, res: Response) {
     try {
       const { id } = req.params;
@@ -276,7 +390,6 @@ export const ordersController = {
       await prisma.order.delete({ where: { id } });
 
       sseService.broadcast('ORDER_DELETED', { id });
-
       return res.json({ success: true, message: 'Pedido excluído com sucesso' });
     } catch (error) {
       console.error('Erro ao excluir pedido:', error);
@@ -284,17 +397,13 @@ export const ordersController = {
     }
   },
 
-  /**
-   * GET /api/pedidos/cozinha/consolidado
-   * Consolida todos os itens dos pedidos em CONFIRMADO e EM_PRODUCAO por data
-   */
   async listaProducao(req: Request, res: Response) {
     try {
-      const { periodo = 'hoje' } = req.query;
+      const { periodo = 'hoje', incluirOrcamentos } = req.query;
 
       const agora = new Date();
       let inicio = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate(), 0, 0, 0);
-      let fim = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate(), 23, 59, 59);
+      let fim = new Date(agora.getFullYear(), agora.getMonth(), agora.getDate(), 23, 59, 59, 999);
 
       if (periodo === 'amanha') {
         inicio.setDate(inicio.getDate() + 1);
@@ -303,44 +412,24 @@ export const ordersController = {
         fim.setDate(fim.getDate() + 7);
       } else if (periodo === 'todos') {
         inicio = new Date(2020, 0, 1);
-        fim = new Date(2030, 11, 31);
+        fim = new Date(2099, 11, 31, 23, 59, 59, 999);
       }
 
-      // Buscar pedidos ativos para produção
+      const statuses =
+        incluirOrcamentos === 'true'
+          ? ['CONFIRMADO', 'EM_PRODUCAO', 'NOVO_ORCAMENTO']
+          : ['CONFIRMADO', 'EM_PRODUCAO'];
+
       const pedidos = await prisma.order.findMany({
         where: {
-          status: {
-            in: ['CONFIRMADO', 'EM_PRODUCAO', 'NOVO_ORCAMENTO'],
-          },
-          dataHoraEntrega: {
-            gte: inicio,
-            lte: fim,
-          },
+          status: { in: statuses },
+          dataHoraEntrega: { gte: inicio, lte: fim },
         },
-        include: {
-          cliente: true,
-          itens: true,
-        },
+        include: { cliente: true, itens: true },
         orderBy: { dataHoraEntrega: 'asc' },
       });
 
-      // Consolidação de itens por nome/unidade
-      const consolidadoMap: Record<
-        string,
-        {
-          nomeProduto: string;
-          unidade: string;
-          quantidadeTotal: number;
-          pedidosRef: {
-            pedidoNumero: string;
-            clienteNome: string;
-            quantidade: number;
-            dataHoraEntrega: string;
-            observacao?: string | null;
-          }[];
-        }
-      > = {};
-
+      const consolidadoMap: Record<string, any> = {};
       pedidos.forEach((p) => {
         p.itens.forEach((item) => {
           const key = `${item.nomeProduto}___${item.unidade}`;
@@ -352,7 +441,6 @@ export const ordersController = {
               pedidosRef: [],
             };
           }
-
           consolidadoMap[key].quantidadeTotal += item.quantidade;
           consolidadoMap[key].pedidosRef.push({
             pedidoNumero: p.numero,
@@ -364,8 +452,8 @@ export const ordersController = {
         });
       });
 
-      const itensConsolidados = Object.values(consolidadoMap).sort((a, b) =>
-        b.quantidadeTotal - a.quantidadeTotal
+      const itensConsolidados = Object.values(consolidadoMap).sort(
+        (a: any, b: any) => b.quantidadeTotal - a.quantidadeTotal
       );
 
       return res.json({

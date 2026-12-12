@@ -2,11 +2,13 @@ FROM node:20-alpine AS builder
 
 WORKDIR /app
 
+RUN apk add --no-cache openssl libc6-compat
+
 COPY package*.json ./
 COPY tsconfig.json ./
 COPY prisma ./prisma/
 
-RUN npm install
+RUN npm ci
 
 COPY src ./src/
 RUN npx prisma generate
@@ -16,15 +18,19 @@ FROM node:20-alpine AS runner
 
 WORKDIR /app
 
+RUN apk add --no-cache openssl libc6-compat tzdata
+
 COPY package*.json ./
+COPY tsconfig.json ./
+COPY prisma/schema.prisma ./schema.prisma
 COPY prisma ./prisma/
 
-RUN npm install --omit=dev
-
+COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
-COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 
 EXPOSE 3001
 
-CMD ["sh", "-c", "npx prisma db push && npx tsx prisma/seed.ts && node dist/server.js"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:3001/api/health >/dev/null 2>&1 || exit 1
+
+CMD ["sh", "-c", "cp -f /app/schema.prisma /app/prisma/schema.prisma && if [ ! -f /app/prisma/dev.db ]; then npx prisma db push --schema=/app/prisma/schema.prisma --skip-generate && npx tsx prisma/seed.ts; else npx prisma db push --schema=/app/prisma/schema.prisma --skip-generate; fi && node dist/server.js"]

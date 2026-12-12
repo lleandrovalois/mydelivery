@@ -5,33 +5,94 @@ import {
   Product,
   Client,
   StoreSettings,
+  PublicBranding,
   DashboardStats,
   ProductionConsolidatedResponse,
 } from '../types/index.ts';
 
 const API_BASE = '/api';
 
+export interface WhatsAppStatus {
+  connected: boolean;
+  state: string;
+  instance: string;
+  configured: boolean;
+  error?: string;
+}
+
+let onUnauthorizedCallback: (() => void) | null = null;
+export function setUnauthorizedHandler(cb: () => void) {
+  onUnauthorizedCallback = cb;
+}
+
+async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const res = await fetch(input, {
+    credentials: 'include',
+    ...init,
+  });
+  if (res.status === 401 && !input.includes('/auth/') && onUnauthorizedCallback) {
+    onUnauthorizedCallback();
+  }
+  return res;
+}
+
 export const api = {
-  // Pedidos
+  async getPublicBranding(): Promise<PublicBranding> {
+    const res = await fetch(`${API_BASE}/public/branding`, { cache: 'no-store' });
+    if (!res.ok) {
+      return {
+        nomeLoja: 'Gestão de Delivery',
+        subtituloLoja: 'Gestão de Pedidos & Atendimento WhatsApp',
+        nomeAtendenteBot: 'Ana',
+        percentualSinal: 50,
+      };
+    }
+    return res.json();
+  },
+
+  async getAuthMe(): Promise<{ authenticated: boolean; user: string | null }> {
+    const res = await fetch(`${API_BASE}/auth/me`, { credentials: 'include', cache: 'no-store' });
+    if (!res.ok) return { authenticated: false, user: null };
+    return res.json();
+  },
+
+  async login(username: string, password: string): Promise<{ success: boolean; user: string }> {
+    const res = await fetch(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Usuário ou senha incorretos.');
+    }
+    return data;
+  },
+
+  async logout(): Promise<void> {
+    await fetch(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'include' }).catch(() => {});
+  },
+
   async getOrders(params?: { status?: string; origem?: string; search?: string }): Promise<Order[]> {
     const query = new URLSearchParams();
     if (params?.status) query.append('status', params.status);
     if (params?.origem) query.append('origem', params.origem);
     if (params?.search) query.append('search', params.search);
 
-    const res = await fetch(`${API_BASE}/pedidos?${query.toString()}`);
+    const res = await apiFetch(`${API_BASE}/pedidos?${query.toString()}`);
     if (!res.ok) throw new Error('Falha ao buscar pedidos');
     return res.json();
   },
 
   async getOrderById(id: string): Promise<Order> {
-    const res = await fetch(`${API_BASE}/pedidos/${id}`);
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}`);
     if (!res.ok) throw new Error('Falha ao buscar pedido');
     return res.json();
   },
 
   async createManualOrder(data: any): Promise<Order> {
-    const res = await fetch(`${API_BASE}/pedidos`, {
+    const res = await apiFetch(`${API_BASE}/pedidos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
@@ -40,8 +101,21 @@ export const api = {
     return res.json();
   },
 
+  async updateOrder(id: string, data: any): Promise<Order> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || 'Falha ao atualizar pedido');
+    }
+    return res.json();
+  },
+
   async updateOrderStatus(id: string, status: OrderStatus): Promise<Order> {
-    const res = await fetch(`${API_BASE}/pedidos/${id}/status`, {
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}/status`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status }),
@@ -50,8 +124,12 @@ export const api = {
     return res.json();
   },
 
-  async updatePaymentStatus(id: string, statusPagamento: PaymentStatus, formaPagamento?: string): Promise<Order> {
-    const res = await fetch(`${API_BASE}/pedidos/${id}/pagamento`, {
+  async updatePaymentStatus(
+    id: string,
+    statusPagamento: PaymentStatus,
+    formaPagamento?: string
+  ): Promise<Order> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}/pagamento`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ statusPagamento, formaPagamento }),
@@ -61,38 +139,35 @@ export const api = {
   },
 
   async deleteOrder(id: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/pedidos/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}`, { method: 'DELETE' });
     if (!res.ok) throw new Error('Falha ao excluir pedido');
   },
 
-  // Produção Cozinha
   async getKitchenProduction(periodo: string = 'hoje'): Promise<ProductionConsolidatedResponse> {
-    const res = await fetch(`${API_BASE}/pedidos/cozinha/consolidado?periodo=${periodo}`);
+    const res = await apiFetch(`${API_BASE}/pedidos/cozinha/consolidado?periodo=${periodo}`);
     if (!res.ok) throw new Error('Falha ao obter lista de produção');
     return res.json();
   },
 
-  // Estatísticas & Dashboard
-  async getStats(): Promise<DashboardStats> {
-    const res = await fetch(`${API_BASE}/estatisticas/resumo`);
+  async getStats(periodo: string = 'todos'): Promise<DashboardStats> {
+    const res = await apiFetch(`${API_BASE}/estatisticas/resumo?periodo=${encodeURIComponent(periodo)}`);
     if (!res.ok) throw new Error('Falha ao buscar estatísticas');
     return res.json();
   },
 
-  // Produtos
   async getProducts(params?: { categoria?: string; ativo?: string; search?: string }): Promise<Product[]> {
     const query = new URLSearchParams();
     if (params?.categoria) query.append('categoria', params.categoria);
     if (params?.ativo) query.append('ativo', params.ativo);
     if (params?.search) query.append('search', params.search);
 
-    const res = await fetch(`${API_BASE}/produtos?${query.toString()}`);
+    const res = await apiFetch(`${API_BASE}/produtos?${query.toString()}`);
     if (!res.ok) throw new Error('Falha ao buscar produtos');
     return res.json();
   },
 
   async createProduct(data: Partial<Product>): Promise<Product> {
-    const res = await fetch(`${API_BASE}/produtos`, {
+    const res = await apiFetch(`${API_BASE}/produtos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
@@ -102,7 +177,7 @@ export const api = {
   },
 
   async updateProduct(id: string, data: Partial<Product>): Promise<Product> {
-    const res = await fetch(`${API_BASE}/produtos/${id}`, {
+    const res = await apiFetch(`${API_BASE}/produtos/${id}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
@@ -112,7 +187,7 @@ export const api = {
   },
 
   async toggleProductActive(id: string): Promise<Product> {
-    const res = await fetch(`${API_BASE}/produtos/${id}/toggle-ativo`, {
+    const res = await apiFetch(`${API_BASE}/produtos/${id}/toggle-ativo`, {
       method: 'PATCH',
     });
     if (!res.ok) throw new Error('Falha ao alterar status do produto');
@@ -120,56 +195,38 @@ export const api = {
   },
 
   async deleteProduct(id: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/produtos/${id}`, { method: 'DELETE' });
+    const res = await apiFetch(`${API_BASE}/produtos/${id}`, { method: 'DELETE' });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       throw new Error(err.error || 'Falha ao excluir produto');
     }
   },
 
-  // Clientes
   async getClients(search?: string): Promise<Client[]> {
     const query = search ? `?search=${encodeURIComponent(search)}` : '';
-    const res = await fetch(`${API_BASE}/clientes${query}`);
+    const res = await apiFetch(`${API_BASE}/clientes${query}`);
     if (!res.ok) throw new Error('Falha ao buscar clientes');
     return res.json();
   },
 
-  async getClientById(id: string): Promise<Client> {
-    const res = await fetch(`${API_BASE}/clientes/${id}`);
-    if (!res.ok) throw new Error('Falha ao buscar cliente');
-    return res.json();
-  },
-
-  async createClient(data: Partial<Client>): Promise<Client> {
-    const res = await fetch(`${API_BASE}/clientes`, {
-      method: 'POST',
+  async toggleClientBotPause(id: string, minutos: number): Promise<Client> {
+    const res = await apiFetch(`${API_BASE}/clientes/${id}/pausar-bot`, {
+      method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
+      body: JSON.stringify({ minutos }),
     });
-    if (!res.ok) throw new Error('Falha ao criar cliente');
+    if (!res.ok) throw new Error('Falha ao atualizar pausa do bot');
     return res.json();
   },
 
-  async updateClient(id: string, data: Partial<Client>): Promise<Client> {
-    const res = await fetch(`${API_BASE}/clientes/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-    });
-    if (!res.ok) throw new Error('Falha ao atualizar cliente');
-    return res.json();
-  },
-
-  // Configurações
   async getSettings(): Promise<StoreSettings> {
-    const res = await fetch(`${API_BASE}/configuracoes`);
+    const res = await apiFetch(`${API_BASE}/configuracoes`);
     if (!res.ok) throw new Error('Falha ao buscar configurações');
     return res.json();
   },
 
-  async updateSettings(data: Partial<StoreSettings>): Promise<StoreSettings> {
-    const res = await fetch(`${API_BASE}/configuracoes`, {
+  async updateSettings(data: any): Promise<StoreSettings> {
+    const res = await apiFetch(`${API_BASE}/configuracoes`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
@@ -178,14 +235,28 @@ export const api = {
     return res.json();
   },
 
-  // Simulador de Pedido do Bot
-  async simulateBotOrder(payload: any, apiKey: string): Promise<any> {
-    const res = await fetch(`${API_BASE}/bot/pedidos`, {
+  async toggleGlobalBotPause(pausado: boolean, minutos?: number): Promise<StoreSettings> {
+    const res = await apiFetch(`${API_BASE}/configuracoes/bot-pausa-global`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pausado, minutos }),
+    });
+    if (!res.ok) throw new Error('Falha ao alterar pausa global do bot');
+    return res.json();
+  },
+
+  async getWhatsAppStatus(): Promise<WhatsAppStatus> {
+    const res = await apiFetch(`${API_BASE}/configuracoes/whatsapp-status`);
+    if (!res.ok) {
+      return { connected: false, state: 'error', instance: 'doceria-bot', configured: true };
+    }
+    return res.json();
+  },
+
+  async simulateBotOrder(payload: any): Promise<any> {
+    const res = await apiFetch(`${API_BASE}/pedidos/simular-bot`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-      },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -196,7 +267,25 @@ export const api = {
   },
 };
 
-// Formatadores Auxiliares pt-BR
+export function formatWhatsAppNumber(raw: string | undefined | null): string {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (!digits.startsWith('55') && digits.length <= 11) {
+    digits = `55${digits}`;
+  }
+  return digits;
+}
+
+export function buildWhatsAppUrl(phone: string | undefined | null, text?: string): string {
+  const num = formatWhatsAppNumber(phone);
+  return text ? `https://wa.me/${num}?text=${encodeURIComponent(text)}` : `https://wa.me/${num}`;
+}
+
+export function toLocalDateTimeInput(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
 export function formatCurrency(value: number | undefined | null): string {
   if (value === undefined || value === null) return 'R$ 0,00';
   return new Intl.NumberFormat('pt-BR', {
@@ -209,13 +298,11 @@ export function formatDateTime(dateStr: string | Date | undefined | null): strin
   if (!dateStr) return '--/--/---- --:--';
   const d = new Date(dateStr);
   if (isNaN(d.getTime())) return '--/--/---- --:--';
-
   const dia = String(d.getDate()).padStart(2, '0');
   const mes = String(d.getMonth() + 1).padStart(2, '0');
   const ano = d.getFullYear();
   const hora = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
-
   return `${dia}/${mes}/${ano} ${hora}:${min}`;
 }
 
@@ -223,12 +310,10 @@ export function formatDateShort(dateStr: string | Date | undefined | null): stri
   if (!dateStr) return '--/--';
   const d = new Date(dateStr);
   if (isNaN(d.getTime())) return '--/--';
-
   const dia = String(d.getDate()).padStart(2, '0');
   const mes = String(d.getMonth() + 1).padStart(2, '0');
   const hora = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
-
   return `${dia}/${mes} às ${hora}:${min}`;
 }
 
@@ -245,6 +330,11 @@ export function formatPhone(phone: string | undefined | null): string {
     const ddd = digits.slice(2, 4);
     const num = digits.slice(4);
     return `+55 (${ddd}) ${num.slice(0, 5)}-${num.slice(5)}`;
+  }
+  if (digits.length === 12 && digits.startsWith('55')) {
+    const ddd = digits.slice(2, 4);
+    const num = digits.slice(4);
+    return `+55 (${ddd}) ${num.slice(0, 4)}-${num.slice(4)}`;
   }
   return phone;
 }

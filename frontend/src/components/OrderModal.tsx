@@ -1,66 +1,112 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   MessageCircle,
   Receipt,
   Trash2,
-  CheckCircle,
-  Clock,
   Truck,
   Store,
-  DollarSign,
-  AlertCircle,
   Bot,
-  User,
   MapPin,
   Calendar,
+  Edit2,
+  Save,
 } from 'lucide-react';
 import { Order, OrderStatus, PaymentStatus } from '../types/index.ts';
-import { formatCurrency, formatDateTime, formatPhone } from '../services/api.ts';
+import {
+  buildWhatsAppUrl,
+  formatCurrency,
+  formatDateTime,
+  formatPhone,
+  toLocalDateTimeInput,
+} from '../services/api.ts';
 
 interface OrderModalProps {
   order: Order | null;
+  nomeLoja: string;
   chavePix: string;
+  percentualSinal: number;
   onClose: () => void;
   onUpdateStatus: (orderId: string, status: OrderStatus) => void;
   onUpdatePayment: (orderId: string, statusPagamento: PaymentStatus, formaPagamento?: string) => void;
+  onUpdateOrder: (orderId: string, data: any) => Promise<void>;
   onDeleteOrder: (orderId: string) => void;
   onOpenTicket: (order: Order) => void;
 }
 
 export const OrderModal: React.FC<OrderModalProps> = ({
   order,
+  nomeLoja,
   chavePix,
+  percentualSinal,
   onClose,
   onUpdateStatus,
   onUpdatePayment,
+  onUpdateOrder,
   onDeleteOrder,
   onOpenTicket,
 }) => {
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const [editTipoEntrega, setEditTipoEntrega] = useState<'ENTREGA' | 'RETIRADA'>('ENTREGA');
+  const [editDataHora, setEditDataHora] = useState('');
+  const [editTaxaEntrega, setEditTaxaEntrega] = useState<number>(0);
+  const [editFormaPagamento, setEditFormaPagamento] = useState<string>('PIX');
+  const [editEndereco, setEditEndereco] = useState('');
+  const [editObs, setEditObs] = useState('');
+
+  useEffect(() => {
+    if (order) {
+      setEditTipoEntrega(order.tipoEntrega);
+      setEditDataHora(toLocalDateTimeInput(new Date(order.dataHoraEntrega)));
+      setEditTaxaEntrega(order.taxaEntrega);
+      setEditFormaPagamento(order.formaPagamento);
+      setEditEndereco(order.enderecoEntrega || order.cliente.endereco || '');
+      setEditObs(order.observacoesGerais || '');
+      setEditing(false);
+      setConfirmDelete(false);
+    }
+  }, [order?.id]);
 
   if (!order) return null;
 
-  const handleOpenWhatsApp = () => {
-    let phone = order.cliente.telefone.replace(/\D/g, '');
-    if (!phone.startsWith('55') && phone.length <= 11) {
-      phone = `55${phone}`;
-    }
+  const orderDeliveryAddress = order.enderecoEntrega || order.cliente.endereco || '';
+  const recentAddresses = (order.cliente.enderecos || []).map((a) => a.endereco).filter(Boolean);
 
-    const msg = `Olá ${order.cliente.nome}! 🧁 Aqui é da *Doceria & Salgateria Sabor Real* sobre o seu pedido *${order.numero}*.\n\n` +
-      `Total: ${formatCurrency(order.total)} | Sinal 50%: ${formatCurrency(order.valorSinal)}\nChave Pix: ${chavePix}`;
-    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(msg)}`, '_blank');
+  const handleOpenWhatsApp = () => {
+    const msg =
+      `Olá ${order.cliente.nome}! Aqui é da *${nomeLoja}* sobre o seu pedido *${order.numero}*.\n\n` +
+      `Total: ${formatCurrency(order.total)}` +
+      (percentualSinal > 0 ? ` | Sinal (${percentualSinal}%): ${formatCurrency(order.valorSinal)}` : '') +
+      (chavePix ? `\nChave Pix: ${chavePix}` : '');
+    window.open(buildWhatsAppUrl(order.cliente.telefone, msg), '_blank');
+  };
+
+  const handleSaveEdit = async () => {
+    try {
+      setSavingEdit(true);
+      await onUpdateOrder(order.id, {
+        tipoEntrega: editTipoEntrega,
+        dataHoraEntrega: editDataHora ? new Date(editDataHora).toISOString() : undefined,
+        taxaEntrega: editTipoEntrega === 'RETIRADA' ? 0 : Number(editTaxaEntrega) || 0,
+        formaPagamento: editFormaPagamento,
+        enderecoCliente: editEndereco,
+        observacoesGerais: editObs,
+      });
+      setEditing(false);
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-fadeIn">
       <div className="bg-white rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden border border-warmborder max-h-[92vh] flex flex-col">
-        {/* Cabeçalho */}
         <div className="px-6 py-4 bg-gradient-to-r from-chocolate-800 to-chocolate-700 text-white flex items-center justify-between">
           <div className="flex items-center space-x-3">
-            <span className="font-extrabold text-xl bg-white/10 px-3 py-1 rounded-xl">
-              {order.numero}
-            </span>
+            <span className="font-extrabold text-xl bg-white/10 px-3 py-1 rounded-xl">{order.numero}</span>
             <div>
               <div className="flex items-center space-x-2">
                 <span className="font-bold text-base">{order.cliente.nome}</span>
@@ -87,12 +133,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           </button>
         </div>
 
-        {/* Corpo do Modal */}
         <div className="p-6 overflow-y-auto space-y-6 flex-1 bg-stone-50/50">
-          {/* Status do Kanban & Mudança Rápida */}
+          {/* Status Kanban */}
           <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm">
             <label className="text-xs font-bold uppercase tracking-wider text-stone-400 block mb-2">
-              Status Atual da Encomenda no Kanban
+              Status Atual do Pedido
             </label>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {[
@@ -110,7 +155,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     onClick={() => onUpdateStatus(order.id, st.id as OrderStatus)}
                     className={`px-3 py-2 rounded-xl text-xs font-bold transition-all text-left ${
                       isActive
-                        ? 'bg-chocolate-700 text-white shadow-sm ring-2 ring-chocolate-700/30'
+                        ? st.id === 'CANCELADO'
+                          ? 'bg-rose-600 text-white shadow-sm'
+                          : 'bg-chocolate-700 text-white shadow-sm ring-2 ring-chocolate-700/30'
                         : 'bg-stone-50 hover:bg-stone-100 text-stone-700 border border-stone-200'
                     }`}
                   >
@@ -121,16 +168,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
           </div>
 
-          {/* Dados do Cliente e Entrega */}
+          {/* Dados do Cliente e Entrega / Edição */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">
-                Dados do Cliente
-              </span>
+              <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">Dados do Cliente</span>
               <p className="font-bold text-sm text-chocolate-900">{order.cliente.nome}</p>
-              <p className="text-xs text-stone-600 flex items-center">
-                <span>Telefone: {formatPhone(order.cliente.telefone)}</span>
-              </p>
+              <p className="text-xs text-stone-600">Telefone: {formatPhone(order.cliente.telefone)}</p>
               <button
                 onClick={handleOpenWhatsApp}
                 className="mt-2 inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold transition-colors"
@@ -141,40 +184,146 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">
-                Logística de Entrega
-              </span>
-              <div className="flex items-center space-x-1.5 font-bold text-sm text-chocolate-900">
-                {order.tipoEntrega === 'ENTREGA' ? (
-                  <>
-                    <Truck className="w-4 h-4 text-chocolate-700" />
-                    <span>Entrega no Endereço</span>
-                  </>
-                ) : (
-                  <>
-                    <Store className="w-4 h-4 text-caramel-600" />
-                    <span>Retirada no Balcão</span>
-                  </>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wider text-stone-400">Logística de Entrega</span>
+                {!editing && (
+                  <button
+                    onClick={() => setEditing(true)}
+                    className="inline-flex items-center space-x-1 text-[11px] font-bold text-caramel-700 hover:underline"
+                  >
+                    <Edit2 className="w-3 h-3" />
+                    <span>Editar</span>
+                  </button>
                 )}
               </div>
-              <p className="text-xs text-stone-600 flex items-center">
-                <Calendar className="w-3.5 h-3.5 mr-1 text-stone-400" />
-                <span>{formatDateTime(order.dataHoraEntrega)}</span>
-              </p>
-              {order.tipoEntrega === 'ENTREGA' && order.cliente.endereco && (
-                <p className="text-xs text-stone-500 flex items-start">
-                  <MapPin className="w-3.5 h-3.5 mr-1 shrink-0 mt-0.5 text-stone-400" />
-                  <span>{order.cliente.endereco}</span>
-                </p>
+
+              {!editing ? (
+                <>
+                  <div className="flex items-center space-x-1.5 font-bold text-sm text-chocolate-900">
+                    {order.tipoEntrega === 'ENTREGA' ? (
+                      <>
+                        <Truck className="w-4 h-4 text-chocolate-700" />
+                        <span>Entrega no Endereço</span>
+                      </>
+                    ) : (
+                      <>
+                        <Store className="w-4 h-4 text-caramel-600" />
+                        <span>Retirada no Balcão</span>
+                      </>
+                    )}
+                  </div>
+                  <p className="text-xs text-stone-600 flex items-center">
+                    <Calendar className="w-3.5 h-3.5 mr-1 text-stone-400" />
+                    <span>{formatDateTime(order.dataHoraEntrega)}</span>
+                  </p>
+                  {order.tipoEntrega === 'ENTREGA' && orderDeliveryAddress && (
+                    <p className="text-xs text-stone-500 flex items-start">
+                      <MapPin className="w-3.5 h-3.5 mr-1 shrink-0 mt-0.5 text-stone-400" />
+                      <span>{orderDeliveryAddress}</span>
+                    </p>
+                  )}
+                </>
+              ) : (
+                <div className="space-y-2 pt-1">
+                  <select
+                    value={editTipoEntrega}
+                    onChange={(e) => setEditTipoEntrega(e.target.value as any)}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-stone-200"
+                  >
+                    <option value="ENTREGA">Entrega no Endereço</option>
+                    <option value="RETIRADA">Retirada no Balcão</option>
+                  </select>
+                  <input
+                    type="datetime-local"
+                    value={editDataHora}
+                    onChange={(e) => setEditDataHora(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-stone-200"
+                  />
+                  {editTipoEntrega === 'ENTREGA' && (
+                    <>
+                      <input
+                        type="text"
+                        placeholder="Endereço de entrega"
+                        value={editEndereco}
+                        onChange={(e) => setEditEndereco(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-stone-200"
+                      />
+                      {recentAddresses.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-stone-400 block">
+                            Últimos endereços do cliente:
+                          </span>
+                          <div className="flex flex-wrap gap-1">
+                            {recentAddresses.slice(0, 5).map((addr, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                onClick={() => setEditEndereco(addr)}
+                                className={`text-[11px] px-2 py-1 rounded-lg border text-left transition-colors ${
+                                  editEndereco === addr
+                                    ? 'bg-caramel-100 border-caramel-400 text-chocolate-900 font-semibold'
+                                    : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                                }`}
+                              >
+                                {addr}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        placeholder="Taxa de entrega (R$)"
+                        value={editTaxaEntrega}
+                        onChange={(e) => setEditTaxaEntrega(parseFloat(e.target.value) || 0)}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-stone-200"
+                      />
+                    </>
+                  )}
+                  <select
+                    value={editFormaPagamento}
+                    onChange={(e) => setEditFormaPagamento(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-stone-200"
+                  >
+                    <option value="PIX">PIX</option>
+                    <option value="CARTAO">Cartão</option>
+                    <option value="DINHEIRO">Dinheiro</option>
+                  </select>
+                  <textarea
+                    rows={2}
+                    placeholder="Observações gerais"
+                    value={editObs}
+                    onChange={(e) => setEditObs(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs border border-stone-200"
+                  />
+                  <div className="flex justify-end space-x-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditing(false)}
+                      className="px-2.5 py-1 rounded-lg text-xs bg-stone-100 text-stone-700"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingEdit}
+                      onClick={handleSaveEdit}
+                      className="inline-flex items-center space-x-1 px-3 py-1 rounded-lg text-xs font-bold bg-caramel-600 text-white hover:bg-caramel-700"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{savingEdit ? 'Salvando...' : 'Salvar'}</span>
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
           </div>
 
-          {/* Itens do Pedido */}
+          {/* Itens */}
           <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-3">
-            <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">
-              Itens Encomendados
-            </span>
+            <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">Itens do Pedido</span>
             <div className="divide-y divide-stone-100">
               {order.itens.map((item, idx) => (
                 <div key={idx} className="py-2.5 flex items-start justify-between gap-3 text-xs">
@@ -190,18 +339,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     )}
                   </div>
                   <div className="text-right shrink-0">
-                    <span className="text-stone-400 block text-[11px]">
-                      {formatCurrency(item.precoUnitario)} un.
-                    </span>
-                    <span className="font-bold text-chocolate-900 text-sm">
-                      {formatCurrency(item.subtotal)}
-                    </span>
+                    <span className="text-stone-400 block text-[11px]">{formatCurrency(item.precoUnitario)} un.</span>
+                    <span className="font-bold text-chocolate-900 text-sm">{formatCurrency(item.subtotal)}</span>
                   </div>
                 </div>
               ))}
             </div>
 
-            {/* Totais */}
             <div className="pt-3 border-t border-stone-100 space-y-1.5 text-xs">
               <div className="flex justify-between text-stone-600">
                 <span>Subtotal dos Itens:</span>
@@ -215,17 +359,19 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 <span>Total do Pedido:</span>
                 <span>{formatCurrency(order.total)}</span>
               </div>
-              <div className="flex justify-between text-xs font-semibold text-caramel-700 bg-caramel-50 p-2 rounded-xl">
-                <span>Valor do Sinal de 50% (Reserva):</span>
-                <span>{formatCurrency(order.valorSinal)}</span>
-              </div>
+              {percentualSinal > 0 && (
+                <div className="flex justify-between text-xs font-semibold text-caramel-700 bg-caramel-50 p-2 rounded-xl">
+                  <span>Valor do Sinal ({percentualSinal}%):</span>
+                  <span>{formatCurrency(order.valorSinal)}</span>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Status do Pagamento */}
+          {/* Pagamento */}
           <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-3">
             <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">
-              Gerenciar Pagamento
+              Gerenciar Pagamento ({order.formaPagamento})
             </span>
             <div className="grid grid-cols-3 gap-2">
               <button
@@ -236,9 +382,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
                 }`}
               >
-                ⏳ Sinal Pendente
+                Pendente
               </button>
-
               <button
                 onClick={() => onUpdatePayment(order.id, 'SINAL_PAGO')}
                 className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
@@ -247,9 +392,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
                 }`}
               >
-                ✅ Sinal 50% Pago
+                Sinal {percentualSinal}% Pago
               </button>
-
               <button
                 onClick={() => onUpdatePayment(order.id, 'PAGO_INTEGRAL')}
                 className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
@@ -258,23 +402,24 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
                 }`}
               >
-                💎 100% Quitado
+                100% Quitado
               </button>
             </div>
+            <p className="text-[11px] text-stone-400">
+              Ao marcar <strong>Sinal {percentualSinal}% Pago</strong> ou <strong>100% Quitado</strong>, o cliente recebe automaticamente a confirmação no WhatsApp.
+            </p>
           </div>
 
-          {/* Observações Gerais */}
-          {order.observacoesGerais && (
+          {order.observacoesGerais && !editing && (
             <div className="bg-amber-50/50 p-4 rounded-2xl border border-amber-200/60">
               <span className="text-xs font-bold uppercase tracking-wider text-amber-900 block mb-1">
-                Observações Gerais do Cliente / Pedido
+                Observações Gerais
               </span>
               <p className="text-xs text-amber-950 leading-relaxed">{order.observacoesGerais}</p>
             </div>
           )}
         </div>
 
-        {/* Rodapé de Ações */}
         <div className="p-4 bg-white border-t border-warmborder flex items-center justify-between">
           <div>
             {!confirmDelete ? (
@@ -287,7 +432,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               </button>
             ) : (
               <div className="flex items-center space-x-2">
-                <span className="text-xs font-bold text-rose-700">Confirmar exclusão?</span>
+                <span className="text-xs font-bold text-rose-700">Confirmar?</span>
                 <button
                   onClick={() => onDeleteOrder(order.id)}
                   className="px-2 py-1 bg-rose-600 text-white rounded text-xs font-bold hover:bg-rose-700"
@@ -312,12 +457,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               <Receipt className="w-4 h-4 text-stone-600" />
               <span>Ver Comanda</span>
             </button>
-
             <button
               onClick={onClose}
               className="px-4 py-2 rounded-xl text-xs font-semibold bg-chocolate-700 hover:bg-chocolate-800 text-white shadow-sm transition-colors"
             >
-              Concluir Edição
+              Fechar
             </button>
           </div>
         </div>

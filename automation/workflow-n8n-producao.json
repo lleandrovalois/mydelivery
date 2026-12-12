@@ -1,0 +1,656 @@
+{
+  "name": "Delivery - Atendimento WhatsApp IA & Gestão de Pedidos (Produção)",
+  "description": null,
+  "active": true,
+  "isArchived": false,
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "evolution-webhook",
+        "options": {}
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000001",
+      "name": "Webhook Evolution API",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "evolution-webhook-doceria"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Valida segredo do webhook, checa pausa global/cliente do bot, carrega configurações/histórico/catálogo e prepara rota de mídia (comprovante/foto referência) ou texto\nconst item = $input.first().json;\nconst headers = item.headers || {};\nconst expectedSecret = $env.N8N_WEBHOOK_SECRET || '';\nconst receivedSecret = headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '';\n\nif (expectedSecret && receivedSecret !== expectedSecret) {\n  return []; // Rejeita chamadas não autorizadas\n}\n\nconst body = item.body || item;\nconst event = String(body.event || '').toLowerCase();\nif (event && event !== 'messages.upsert' && event !== 'messages_upsert') {\n  return [];\n}\n\nconst data = body.data || body;\nconst key = data.key || {};\n\n// Filtro 1: Ignorar mensagens enviadas pelo próprio bot/loja\nif (key.fromMe) {\n  return [];\n}\n\n// Filtro 2: Ignorar grupos (@g.us) e status (@broadcast); resolver @lid via remoteJidAlt quando disponível\nconst rawRemoteJid = key.remoteJid || data.remoteJid || '';\nconst altJid = key.remoteJidAlt || '';\nconst remoteJid = (rawRemoteJid.includes('@lid') && altJid && altJid.includes('@s.whatsapp.net'))\n  ? altJid\n  : rawRemoteJid;\n\nif (!remoteJid || remoteJid.includes('@g.us') || remoteJid.includes('@broadcast')) {\n  return [];\n}\n\nconst cleanPhone = remoteJid.replace('@s.whatsapp.net', '').replace('@lid', '').replace(/\\D/g, '');\nif (cleanPhone.length < 10) {\n  return [];\n}\n\nconst pushName = data.pushName || 'Cliente';\nconst instance = body.instance || 'doceria-bot';\nconst message = data.message || {};\n\nconst apiBase = ($env.APP_API_URL || 'http://delivery-backend:3001').replace(/\\/$/, '');\nconst botKey = $env.BOT_API_KEY || '';\nconst evoBase = ($env.EVOLUTION_API_URL || 'http://delivery-evolution-api:8080').replace(/\\/$/, '');\nconst evoKey = $env.EVOLUTION_API_KEY || '';\n\n// Carrega configurações dinâmicas da loja, histórico do cliente e catálogo ativo em paralelo\nlet loja = {\n  nomeLoja: 'Nossa Loja',\n  nomeAtendenteBot: 'Ana',\n  chavePix: '',\n  taxaEntregaPadrao: 12,\n  percentualSinal: 50,\n  taxasPorBairro: [],\n  horarioFuncionamento: 'Segunda a Sábado, das 08h às 19h',\n  antecedenciaMinimaHoras: 24,\n  mensagemBoasVindasBot: '',\n  botPausado: false,\n};\nlet clienteInfo = { existe: false, botPaused: false, cliente: null };\nlet catalogoTexto = 'Catálogo não pré-carregado — utilize a ferramenta consultar_catalogo.';\nlet catalogoCarregado = false;\n\nconst [resLoja, resCliente, resCatalogo] = await Promise.allSettled([\n  this.helpers.httpRequest({\n    method: 'GET',\n    url: `${apiBase}/api/bot/configuracoes`,\n    headers: { 'x-api-key': botKey },\n    json: true,\n    timeout: 5000,\n  }),\n  this.helpers.httpRequest({\n    method: 'GET',\n    url: `${apiBase}/api/bot/cliente/${cleanPhone}`,\n    headers: { 'x-api-key': botKey },\n    json: true,\n    timeout: 5000,\n  }),\n  this.helpers.httpRequest({\n    method: 'GET',\n    url: `${apiBase}/api/bot/catalogo`,\n    headers: { 'x-api-key': botKey },\n    json: true,\n    timeout: 5000,\n  }),\n]);\n\nif (resLoja.status === 'fulfilled' && resLoja.value) {\n  loja = resLoja.value;\n}\nif (resCliente.status === 'fulfilled' && resCliente.value) {\n  clienteInfo = resCliente.value;\n}\nif (resCatalogo.status === 'fulfilled' && resCatalogo.value && Array.isArray(resCatalogo.value.categorias) && resCatalogo.value.categorias.length > 0) {\n  const linhas = [];\n  for (const grupo of resCatalogo.value.categorias) {\n    linhas.push(`*${grupo.categoria}:*`);\n    for (const p of (grupo.itens || [])) {\n      const precoFmt = Number(p.preco || 0).toFixed(2).replace('.', ',');\n      const unid = p.unidade ? ` (${p.unidade})` : '';\n      const desc = p.descricao ? ` — ${p.descricao}` : '';\n      linhas.push(`• ${p.nome}${unid} — R$ ${precoFmt}${desc}`);\n    }\n    linhas.push('');\n  }\n  catalogoTexto = linhas.join('\\n').trim();\n  catalogoCarregado = true;\n}\n\n// Se o bot estiver pausado globalmente ou pausado para este cliente, permanece em silêncio\nif ((loja && loja.botPausado) || (clienteInfo && clienteInfo.botPaused)) {\n  return [];\n}\n\nconst senderName = (clienteInfo?.cliente?.nome) || pushName;\n\n// Extrai texto e detecta mídias (comprovante Pix / imagem / documento / áudio)\nconst imgMsg = message.imageMessage || null;\nconst docMsg = message.documentMessage || message.documentWithCaptionMessage?.message?.documentMessage || null;\nconst hasImage = Boolean(imgMsg);\nconst hasDoc = Boolean(docMsg);\nconst hasAudio = Boolean(message.audioMessage);\n\nlet texto =\n  message.conversation ||\n  message.extendedTextMessage?.text ||\n  imgMsg?.caption ||\n  message.videoMessage?.caption ||\n  docMsg?.caption ||\n  '';\n\ntexto = String(texto || '').trim();\n\n// Data/hora atual no fuso America/Sao_Paulo para o LLM calcular datas corretamente\nconst now = new Date();\nconst dataHoraAtual = new Intl.DateTimeFormat('pt-BR', {\n  timeZone: 'America/Sao_Paulo',\n  weekday: 'long',\n  year: 'numeric',\n  month: '2-digit',\n  day: '2-digit',\n  hour: '2-digit',\n  minute: '2-digit',\n}).format(now);\n\nconst isoDataAtual = new Intl.DateTimeFormat('sv-SE', {\n  timeZone: 'America/Sao_Paulo',\n  year: 'numeric',\n  month: '2-digit',\n  day: '2-digit',\n  hour: '2-digit',\n  minute: '2-digit',\n}).format(now).replace(' ', 'T') + '-03:00';\n\nconst statusLabels = {\n  NOVO_ORCAMENTO: 'Novo / Aguardando confirmação',\n  CONFIRMADO: 'Confirmado',\n  EM_PRODUCAO: 'Em Produção',\n  PRONTO_ENTREGA: 'Pronto / Saiu para Entrega',\n  CONCLUIDO: 'Concluído',\n  CANCELADO: 'Cancelado',\n};\n\nconst pctSinal = loja.percentualSinal ?? 50;\nconst payLabels = {\n  PENDENTE: 'Pagamento Pendente',\n  SINAL_PAGO: `Sinal de ${pctSinal}% Pago`,\n  PAGO_INTEGRAL: '100% Quitado',\n};\n\nlet clienteContexto = 'Cliente novo (ainda sem cadastro anterior).';\nlet pedidoPendente = null;\n\nif (clienteInfo && clienteInfo.existe && clienteInfo.cliente) {\n  const c = clienteInfo.cliente;\n  const partes = [`Cliente já cadastrado! Nome salvo: ${c.nome}. Total de pedidos anteriores: ${c.totalPedidos || 0}.`];\n\n  const enderecos = Array.isArray(c.enderecosRecentes) && c.enderecosRecentes.length > 0\n    ? c.enderecosRecentes.slice(0, 5)\n    : (c.ultimoEndereco ? [c.ultimoEndereco] : []);\n\n  if (enderecos.length > 0) {\n    partes.push('Endereços utilizados anteriormente (do mais recente ao mais antigo):');\n    enderecos.forEach((addr, idx) => {\n      partes.push(`  ${idx + 1}. ${addr}`);\n    });\n  } else {\n    partes.push('Endereços cadastrados: nenhum endereço de entrega salvo ainda.');\n  }\n\n  const pedidos = Array.isArray(c.ultimosPedidos) ? c.ultimosPedidos : [];\n  if (pedidos.length > 0) {\n    partes.push('Pedidos recentes do cliente (em tempo real do sistema):');\n    pedidos.forEach((p) => {\n      const stTxt = statusLabels[p.status] || p.status;\n      const pgTxt = payLabels[p.statusPagamento] || p.statusPagamento || 'Pendente';\n      const totalFmt = Number(p.total || 0).toFixed(2).replace('.', ',');\n      const itensTxt = Array.isArray(p.itens) && p.itens.length > 0 ? p.itens.join(', ') : '';\n      partes.push(`  • ${p.numero} | Status: ${stTxt} | Pagamento: ${pgTxt} | Total: R$ ${totalFmt}${itensTxt ? ` | Itens: ${itensTxt}` : ''}`);\n    });\n  } else {\n    partes.push('Pedidos recentes: nenhum.');\n  }\n\n  const ativos = Array.isArray(c.pedidosAtivos) ? c.pedidosAtivos : [];\n  pedidoPendente = ativos.find((p) => p.statusPagamento !== 'PAGO_INTEGRAL') || ativos[0] || null;\n  clienteContexto = partes.join('\\n');\n}\n\nconst taxasBairroTexto = Array.isArray(loja.taxasPorBairro) && loja.taxasPorBairro.length > 0\n  ? loja.taxasPorBairro.map(b => `${b.bairro}: R$ ${Number(b.taxa).toFixed(2)}`).join('; ')\n  : `Taxa padrão de entrega: R$ ${Number(loja.taxaEntregaPadrao ?? 12).toFixed(2)}`;\n\n// Helper para enviar mensagem direta no WhatsApp\nconst sendWa = async (textMsg) => {\n  try {\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${evoBase}/message/sendText/${encodeURIComponent(instance)}`,\n      headers: { apikey: evoKey, 'Content-Type': 'application/json' },\n      body: {\n        number: cleanPhone,\n        options: { delay: 1000, presence: 'composing', linkPreview: false },\n        text: textMsg,\n      },\n      json: true,\n      timeout: 8000,\n    });\n  } catch (e) {}\n};\n\n// Se enviou imagem ou documento (PDF etc.), valida via Gemini Multimodal\nif (hasImage || hasDoc) {\n  const rawMime = String(imgMsg?.mimetype || docMsg?.mimetype || (hasImage ? 'image/jpeg' : 'application/pdf'))\n    .split(';')[0]\n    .trim()\n    .toLowerCase();\n  const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;\n  const fileName = String(docMsg?.fileName || '').trim();\n\n  const SUPPORTED_MIMES = new Set([\n    'image/jpeg',\n    'image/png',\n    'image/webp',\n    'image/heic',\n    'image/heif',\n    'application/pdf',\n  ]);\n\n  if (!SUPPORTED_MIMES.has(mimeType)) {\n    await sendWa(\n      `Oi, ${senderName}! Recebi o arquivo${fileName ? ` *${fileName}*` : ''}, mas não consigo ler esse formato por aqui. 😊\\n\\n` +\n      `Se for um *comprovante de pagamento*, por favor envie como *imagem (print/foto)* ou *PDF* oficial do banco!`\n    );\n    return [];\n  }\n\n  // Obtém base64 diretamente do webhook (webhookBase64=true) ou via fallback Evolution API\n  let mediaBase64 = String(message.base64 || data.base64 || '').trim();\n  if (mediaBase64.includes('base64,')) {\n    mediaBase64 = mediaBase64.split('base64,').pop().trim();\n  }\n\n  if (!mediaBase64) {\n    try {\n      const b64Res = await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${evoBase}/chat/getBase64FromMediaMessage/${encodeURIComponent(instance)}`,\n        headers: { apikey: evoKey, 'Content-Type': 'application/json' },\n        body: { message: { key: data.key, message: data.message }, convertToMp4: false },\n        json: true,\n        timeout: 12000,\n      });\n      if (b64Res && b64Res.base64) {\n        mediaBase64 = String(b64Res.base64).replace(/^data:[^;]+;base64,/, '').trim();\n      }\n    } catch (e) {}\n  }\n\n  // Se não conseguiu baixar mídia ou arquivo muito grande (>10MB), cai no fallback seguro\n  if (!mediaBase64 || mediaBase64.length > 14000000) {\n    try {\n      await this.helpers.httpRequest({\n        method: 'POST',\n        url: `${apiBase}/api/bot/media-alerta`,\n        headers: { 'x-api-key': botKey, 'Content-Type': 'application/json' },\n        body: {\n          telefone: cleanPhone,\n          nome: senderName,\n          tipoMidia: hasDoc ? 'documento/comprovante' : 'imagem/comprovante',\n          categoria: 'MIDIA_GERAL',\n          legenda: texto || null,\n          resumo: 'Arquivo recebido (verificação manual recomendada no WhatsApp).',\n        },\n        json: true,\n        timeout: 4000,\n      });\n    } catch (e) {}\n\n    if (!texto) {\n      await sendWa(\n        `Recebi seu arquivo aqui, ${senderName}! Já avisei nossa equipe da *${loja.nomeLoja}* para conferir e te dar retorno rapidinho.`\n      );\n      return [];\n    }\n    // Se tiver legenda, segue para o agente com texto\n  } else {\n    const pedidoResumo = pedidoPendente\n      ? `Pedido em aberto: ${pedidoPendente.numero} | Total: R$ ${Number(pedidoPendente.total || 0).toFixed(2)} | Sinal (${pctSinal}%): R$ ${Number(pedidoPendente.valorSinal || 0).toFixed(2)} | Status pagamento: ${pedidoPendente.statusPagamento}`\n      : 'Cliente não possui pedido pendente registrado no momento.';\n\n    const promptAnalise = [\n      'Você é um verificador RIGOROSO de documentos e imagens recebidas no WhatsApp de uma loja de delivery de alimentos/doceria/salgateria.',\n      '',\n      'DADOS OFICIAIS DA LOJA PARA CONFERÊNCIA:',\n      `- Nome da loja: ${loja.nomeLoja || 'Nossa Loja'}`,\n      `- Chave Pix oficial cadastrada: ${loja.chavePix || 'não informada'}`,\n      `- Banco / Instituição oficial da Chave Pix: ${loja.bancoPix || 'não informado'}`,\n      `- ${pedidoResumo}`,\n      `- Legenda enviada pelo cliente junto com o arquivo: ${texto || '(sem legenda)'}`,\n      '',\n      'CLASSIFIQUE O ARQUIVO ANEXADO EM EXATAMENTE UMA DAS 5 CATEGORIAS:',\n      '1. \"COMPROVANTE_VALIDO\": É claramente um comprovante de pagamento JÁ CONCLUÍDO / EFETUADO / REALIZADO (Pix realizado, transferência concluída, TED, cartão aprovado, boleto pago com autenticação).',\n      '2. \"COMPROVANTE_AGENDADO\": É tela de agendamento futuro, revisão antes de confirmar senha, QR Code para pagar, transferência pendente/em análise ou comprovante sem confirmação de conclusão.',\n      '3. \"COMPROVANTE_ILEGIVEL\": Parece ser um comprovante de pagamento, mas está borrado, cortado, escuro ou sem valor legível.',\n      '4. \"FOTO_REFERENCIA_PRODUTO\": É foto/imagem de bolo, torta, doce, salgado, comida, kit festa, decoração, tema de festa ou produto alimentício enviada como inspiração/referência do que o cliente deseja encomendar.',\n      '5. \"NAO_COMPROVANTE\": Qualquer outra imagem ou PDF que NÃO seja comprovante de pagamento e NÃO seja foto de referência de produto (ex.: selfie, meme, documento pessoal RG/CNH, relatório impresso, foto aleatória, print de conversa, boleto em aberto não pago).',\n      '',\n      'REGRAS ESTRITAS DE EXTRAÇÃO E VERIFICAÇÃO (apenas quando COMPROVANTE_VALIDO):',\n      '- Extraia \"destinatarioNome\": o nome completo do recebedor/beneficiário (seção \"Para\" / \"Recebedor\" / \"Destinatário\" — NUNCA confunda com o pagador/\"De\").',\n      '- Extraia \"destinatarioChave\": procure em TODO o comprovante a chave Pix usada para o pagamento (seção \"Chave\", \"Chave Pix\", e-mail, telefone/celular, CPF/CNPJ ou chave aleatória do DESTINATÁRIO). Só retorne null se o comprovante realmente NÃO exibir nenhuma chave Pix.',\n      '- Extraia \"bancoDestino\": o nome exato da instituição/banco do DESTINATÁRIO/RECEBEDOR (ex.: \"Mercado Pago\", \"Nu Pagamentos / Nubank\", \"Itaú\", \"Banco do Brasil\", \"Caixa\", \"Bradesco\", \"Santander\", \"Banco Inter\", \"PicPay\", \"C6 Bank\", \"PagBank\"). NUNCA confunda com o banco do pagador.',\n      '- REGRA CRÍTICA DE CHAVE PIX: se o comprovante exibir uma \"destinatarioChave\" DIFERENTE da \"Chave Pix oficial cadastrada\" (ex.: enviou para telefone, CPF ou outro e-mail), marque \"chavePixDivergente\": true e \"destinatarioDivergente\": true — MESMO QUE O NOME DO BENEFICIÁRIO SEJA O MESMO!',\n      '- REGRA DE BANCO DESTINO: se o \"Banco / Instituição oficial da Chave Pix\" estiver informado acima e \"bancoDestino\" for de outra instituição financeira diferente, marque \"bancoDestinoDivergente\": true e \"destinatarioDivergente\": true — MESMO QUE O NOME DO BENEFICIÁRIO SEJA O MESMO!',\n      '- Se o destinatário (nome/empresa) for claramente de outra pessoa/empresa sem relação com a loja nem com a chave Pix cadastrada, marque \"destinatarioDivergente\": true.',\n      '',\n      'RETORNE APENAS UM OBJETO JSON VÁLIDO (sem markdown) NO SEGUINTE FORMATO:',\n      '{',\n      '  \"classificacao\": \"COMPROVANTE_VALIDO\" | \"COMPROVANTE_AGENDADO\" | \"COMPROVANTE_ILEGIVEL\" | \"FOTO_REFERENCIA_PRODUTO\" | \"NAO_COMPROVANTE\",',\n      '  \"ehComprovante\": boolean,',\n      '  \"valor\": number | null,',\n      '  \"dataHora\": string | null,',\n      '  \"destinatarioNome\": string | null,',\n      '  \"destinatarioChave\": string | null,',\n      '  \"bancoDestino\": string | null,',\n      '  \"chavePixDivergente\": boolean,',\n      '  \"bancoDestinoDivergente\": boolean,',\n      '  \"destinatarioDivergente\": boolean,',\n      '  \"motivoDestinatarioDivergente\": string | null,',\n      '  \"descricaoProdutoReferencia\": string | null,',\n      '  \"motivoRecusa\": string | null,',\n      '  \"resumoCurto\": string',\n      '}'\n    ].join('\\n');\n\n    const geminiPayload = {\n      contents: [\n        {\n          role: 'user',\n          parts: [\n            { text: promptAnalise },\n            {\n              inlineData: {\n                mimeType,\n                data: mediaBase64,\n              },\n            },\n          ],\n        },\n      ],\n      generationConfig: {\n        temperature: 0.1,\n        responseMimeType: 'application/json',\n      },\n    };\n\n    return [{\n      json: {\n        route: 'MEDIA',\n        remoteJid,\n        senderPhone: cleanPhone,\n        senderName,\n        userMessage: texto,\n        instance,\n        dataHoraAtual,\n        isoDataAtual,\n        clienteContexto,\n        taxasBairroTexto,\n        catalogoTexto,\n        catalogoCarregado,\n        loja,\n        pedidoPendente,\n        mediaMimeType: mimeType,\n        mediaFileName: fileName,\n        hasImage,\n        hasDoc,\n        geminiPayload,\n        timestamp: now.toISOString(),\n      },\n    }];\n  }\n}\n\n// Se enviou áudio sem texto, avisa o painel e orienta gentilmente a enviar por texto\nif (hasAudio && !texto) {\n  try {\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${apiBase}/api/bot/media-alerta`,\n      headers: { 'x-api-key': botKey, 'Content-Type': 'application/json' },\n      body: { telefone: cleanPhone, nome: senderName, tipoMidia: 'áudio', categoria: 'MIDIA_GERAL', legenda: null },\n      json: true,\n      timeout: 4000,\n    });\n  } catch (e) {}\n  await sendWa(\n    `Oi, ${senderName}! Recebi seu áudio, mas por aqui eu só consigo ler mensagens de texto. Se puder escrever rapidinho o que você precisa, já te atendo na hora!`\n  );\n  return [];\n}\n\nif (!texto) {\n  return [];\n}\n\nreturn [{\n  json: {\n    route: 'TEXT',\n    remoteJid,\n    senderPhone: cleanPhone,\n    senderName,\n    userMessage: texto,\n    instance,\n    dataHoraAtual,\n    isoDataAtual,\n    clienteContexto,\n    taxasBairroTexto,\n    catalogoTexto,\n    catalogoCarregado,\n    loja,\n    pedidoPendente,\n    timestamp: now.toISOString(),\n  }\n}];"
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000002",
+      "name": "Filtrar e Normalizar Mensagem",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.userMessage }}",
+        "hasOutputParser": false,
+        "options": {
+          "systemMessage": "=Você é {{ $json.loja.nomeAtendenteBot || 'Ana' }}, atendente virtual simpática, ágil e acolhedora da *{{ $json.loja.nomeLoja }}* no WhatsApp.\n\nCONTEXTO ATUAL (USE SEMPRE COMO REFERÊNCIA DE DATA/HORA):\n- Data e hora agora (Brasília): {{ $json.dataHoraAtual }} ({{ $json.isoDataAtual }})\n- Horário de funcionamento da loja: {{ $json.loja.horarioFuncionamento || 'Consulte a equipe' }}\n- Antecedência mínima recomendada: {{ $json.loja.antecedenciaMinimaHoras ?? 24 }} hora(s)\n- Sinal para confirmação do pedido: {{ $json.loja.percentualSinal ?? 50 }}%\n- Regras de taxa de entrega: {{ $json.taxasBairroTexto }} (taxa padrão R$ {{ $json.loja.taxaEntregaPadrao ?? 12 }}; retirada no balcão é grátis)\n{{ $json.loja.mensagemBoasVindasBot ? '- Regras extras da loja: ' + $json.loja.mensagemBoasVindasBot : '' }}\n\nDADOS DO CLIENTE ATUAL (ATUALIZADO EM TEMPO REAL):\n- Nome: {{ $json.senderName }}\n- Telefone: {{ $json.senderPhone }}\n- Histórico:\n{{ $json.clienteContexto }}\n\nCATÁLOGO ATUAL DA LOJA (EM TEMPO REAL — USE SEMPRE ESTES NOMES E PREÇOS EXATOS):\n{{ $json.catalogoTexto }}\n\nSUAS DIRETRIZES DE ATENDIMENTO:\n1. **Tom de Voz:** Acolhedor, claro, educado e objetivo (mensagens fáceis de ler no WhatsApp, usando negrito com asterisco simples `*texto*`).\n2. **Consultar Catálogo:** O catálogo completo e atualizado em tempo real já está listado acima em `CATÁLOGO ATUAL DA LOJA`. Sempre que o cliente pedir o menu, cardápio, opções, produtos ou preços, apresente os itens diretamente com base na lista acima (organizados por categoria e com preços), sem precisar fazer chamadas extras de ferramenta. Use a ferramenta `consultar_catalogo` apenas se o catálogo acima não tiver sido carregado. NUNCA invente produtos, sabores ou preços fora do catálogo.\n3. **Montagem do Pedido e Escolha de Endereço:**\n   - Confirme os itens exatos do catálogo e as quantidades.\n   - Pergunte a data e horário desejados para entrega ou retirada. Converta datas relativas (\"hoje\", \"amanhã\", \"sábado\") usando a Data e hora agora acima para gerar `dataHoraEntrega` no formato ISO com fuso `-03:00` (ex: `2026-12-12T18:00:00-03:00`).\n   - Pergunte se deseja `ENTREGA` ou `RETIRADA`.\n   - Se for `ENTREGA`:\n     * Verifique a lista de `Endereços utilizados anteriormente` em `DADOS DO CLIENTE ATUAL`.\n     * Se houver 1 ou mais endereços salvos (até os últimos 5), APRESENTE A LISTA NUMERADA de endereços já utilizados e pergunte ao cliente qual deles deseja usar (pelo número) ou se prefere informar um novo endereço completo com bairro.\n     * Nunca assuma nem sobrescreva o endereço sem confirmação do cliente; envie o endereço escolhido completo no campo `enderecoEntrega` da ferramenta `registrar_pedido`.\n   - Pergunte a forma de pagamento (`PIX`, `CARTAO` ou `DINHEIRO`).\n4. **Registro do Pedido:**\n   - Somente após o cliente confirmar todos os detalhes, chame OBRIGATORIAMENTE `registrar_pedido`.\n   - Em `telefoneCliente`, envie exatamente `{{ $json.senderPhone }}`.\n   - Em `itens`, envie um array JSON válido usando os nomes exatos do catálogo, ex: `[{\"nome\": \"Nome Exato\", \"quantidade\": 1, \"observacao\": \"...\"}]`.\n   - Nunca dê descontos nem zere a taxa de entrega por conta própria — o sistema calcula o valor oficial automaticamente.\n5. **Fechamento e Pagamento:**\n   - Use EXATAMENTE os valores retornados por `registrar_pedido` (número do pedido, total, taxa de entrega, valor do sinal e chave Pix).\n   - Se `valorSinal > 0` e houver `chavePix`, informe o valor do sinal ({{ $json.loja.percentualSinal ?? 50 }}%) e a chave Pix para o cliente enviar o comprovante por aqui mesmo.\n   - Se a ferramenta retornar erro de item não encontrado, consulte o catálogo e peça confirmação ao cliente com o nome correto.\n6. **Cancelamento de Pedido (REGRA OBRIGATÓRIA):**\n   - Quando o cliente pedir para cancelar um pedido, verifique os `Pedidos recentes do cliente` acima.\n   - Se o cliente tiver mais de um pedido ativo e não informar qual número deseja cancelar, liste os pedidos ativos (`#numero`, itens e total) e pergunte qual deles deseja cancelar.\n   - Para efetivar o cancelamento, chame OBRIGATORIAMENTE a ferramenta `cancelar_pedido` enviando `telefoneCliente` = `{{ $json.senderPhone }}`, `numeroPedido` (ex: `#008`) e `motivo` (se informado).\n   - **NUNCA** diga ao cliente que o pedido foi cancelado sem ANTES chamar `cancelar_pedido` e receber `success: true` no retorno da ferramenta!\n   - Se `cancelar_pedido` retornar erro (ex.: pedido já pronto/saiu para entrega, já concluído ou não encontrado), explique exatamente o motivo retornado com simpatia.\n7. **Status de Pedidos e Pagamentos:**\n   - Sempre que o cliente perguntar sobre o andamento de um pedido ou se o pagamento (sinal de {{ $json.loja.percentualSinal ?? 50 }}% ou 100% quitado) já foi confirmado, consulte `Pedidos recentes do cliente` acima e informe o status exato do pedido e do pagamento."
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000003",
+      "name": "AI Agent - Atendente Virtual",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        820,
+        340
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3.5-flash-lite",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000004",
+      "name": "Google Gemini Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        680,
+        520
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "CONFIGURE_SUA_CREDENCIAL_GEMINI",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Filtrar e Normalizar Mensagem').item.json.remoteJid }}",
+        "contextWindowLength": 10
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000005",
+      "name": "Buffer Memory por Telefone",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        820,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "toolDescription": "Consulta os produtos ativos e preços atuais da doceria e salgateria organizados por categoria. Use sempre que o cliente perguntar sobre opções, cardápio ou valores.",
+        "method": "GET",
+        "url": "http://delivery-backend:3001/api/bot/catalogo",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "parametersQuery": {
+          "values": [
+            {
+              "name": "categoria",
+              "valueProvider": "modelOptional"
+            }
+          ]
+        },
+        "placeholderDefinitions": {
+          "values": [
+            {
+              "name": "categoria",
+              "type": "string",
+              "description": "Categoria ou termo para busca (ex: Bolos, Salgados, Bebidas, Doces) ou deixe vazio para ver tudo"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.BOT_API_KEY }}",
+              "valueProvider": "fieldValue"
+            }
+          ]
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000006",
+      "name": "consultar_catalogo",
+      "type": "@n8n/n8n-nodes-langchain.toolHttpRequest",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "toolDescription": "Registra e salva o pedido finalizado no sistema da doceria quando o cliente confirma os itens, data/hora e entrega. Retorna o número do pedido, totais e chave Pix para sinal de 50%.",
+        "method": "POST",
+        "url": "http://delivery-backend:3001/api/bot/pedidos",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.BOT_API_KEY }}",
+              "valueProvider": "fieldValue"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json",
+              "valueProvider": "fieldValue"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "keypair",
+        "parametersBody": {
+          "values": [
+            {
+              "name": "nomeCliente",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "telefoneCliente",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "enderecoEntrega",
+              "valueProvider": "modelOptional"
+            },
+            {
+              "name": "tipoEntrega",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "dataHoraEntrega",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "itens",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "taxaEntrega",
+              "valueProvider": "modelOptional"
+            },
+            {
+              "name": "formaPagamento",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "observacoesGerais",
+              "valueProvider": "modelOptional"
+            },
+            {
+              "name": "origem",
+              "value": "WHATSAPP_BOT",
+              "valueProvider": "fieldValue"
+            }
+          ]
+        },
+        "placeholderDefinitions": {
+          "values": [
+            {
+              "name": "nomeCliente",
+              "type": "string",
+              "description": "Nome completo do cliente"
+            },
+            {
+              "name": "telefoneCliente",
+              "type": "string",
+              "description": "Telefone do cliente com DDD (somente dígitos)"
+            },
+            {
+              "name": "enderecoEntrega",
+              "type": "string",
+              "description": "Endereço completo de entrega com bairro e ponto de referência (ou Retirada no balcão)"
+            },
+            {
+              "name": "tipoEntrega",
+              "type": "string",
+              "description": "ENTREGA ou RETIRADA"
+            },
+            {
+              "name": "dataHoraEntrega",
+              "type": "string",
+              "description": "Data e horário acordados (ex: 2026-11-23T21:00:00 ou hoje às 21h)"
+            },
+            {
+              "name": "itens",
+              "type": "string",
+              "description": "Lista de itens do pedido: [{\"nome\": \"Nome do Produto\", \"quantidade\": 1}] ou texto descritivo dos produtos e quantidades"
+            },
+            {
+              "name": "taxaEntrega",
+              "type": "number",
+              "description": "Valor da taxa de entrega em reais (0 se retirada)"
+            },
+            {
+              "name": "formaPagamento",
+              "type": "string",
+              "description": "PIX, CARTAO ou DINHEIRO"
+            },
+            {
+              "name": "observacoesGerais",
+              "type": "string",
+              "description": "Observações gerais adicionais do pedido"
+            }
+          ]
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000007",
+      "name": "registrar_pedido",
+      "type": "@n8n/n8n-nodes-langchain.toolHttpRequest",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://delivery-evolution-api:8080/message/sendText/{{ $('Filtrar e Normalizar Mensagem').item.json.instance }}",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.EVOLUTION_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"number\": \"{{ $('Filtrar e Normalizar Mensagem').item.json.senderPhone }}\",\n  \"options\": {\n    \"delay\": 1200,\n    \"presence\": \"composing\",\n    \"linkPreview\": false\n  },\n  \"text\": {{ JSON.stringify(($json.output || '').trim() || 'Olá! Como posso ajudar você hoje? Se quiser ver nosso cardápio, é só pedir!') }}\n}"
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000008",
+      "name": "Enviar Resposta WhatsApp (Evolution API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1160,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 🤖 Delivery - Atendente WhatsApp (Google Gemini 3.5 Flash Lite)\n\nEste fluxo recebe mensagens da Evolution API, filtra bots/grupos/mídias, pré-carrega configurações e catálogo ativo em tempo real do backend (reduzindo chamadas de IA pela metade), mantém memória por telefone, registra pedidos no Kanban e conta com fallback automático de resiliência (envio direto do cardápio caso o LLM esteja indisponível).",
+        "height": 220,
+        "width": 460
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000009",
+      "name": "Sticky Note - Instruções Gemini",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        200,
+        50
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fallback de resiliência caso o modelo de IA retorne erro (ex.: 429 cota, 503 instabilidade ou timeout)\nconst ctx = $('Filtrar e Normalizar Mensagem').first().json;\nconst msg = String(ctx.userMessage || '').toLowerCase();\nconst nomeLoja = ctx.loja?.nomeLoja || 'Nossa Loja';\nconst nomeCliente = ctx.senderName || 'Cliente';\nconst pedeMenu = /\\b(menu|card[aá]pio|cat[aá]logo|pre[cç]os?|valores?|op[cç][oõ]es|produtos?|bolos?|tortas?|salgados?|doces?|bebidas?|kits?|lista|sabores?)\\b/i.test(msg);\n\nlet output = '';\nif (pedeMenu && ctx.catalogoCarregado && ctx.catalogoTexto) {\n  const taxa = Number(ctx.loja?.taxaEntregaPadrao ?? 12).toFixed(2).replace('.', ',');\n  output =\n    `Olá, ${nomeCliente}! 😊 Confira o cardápio atualizado da *${nomeLoja}*:\\n\\n` +\n    `${ctx.catalogoTexto}\\n\\n` +\n    `🚚 *Taxa de entrega padrão:* R$ ${taxa} (retirada no balcão é grátis)\\n` +\n    `🕒 *Horário:* ${ctx.loja?.horarioFuncionamento || 'Consulte nossa equipe'}\\n\\n` +\n    `Me diga quais itens e quantidades você gostaria de pedir!`;\n} else {\n  output =\n    `Oi, ${nomeCliente}! 😊 Estamos com uma breve instabilidade momentânea no atendimento automático da *${nomeLoja}*.\\n\\n` +\n    `Se quiser ver o nosso cardápio completo agora mesmo, basta responder *menu* ou *cardápio*.\\n` +\n    `Se já souber o que deseja, envie os itens, quantidades, data/horário e se será entrega ou retirada que já te ajudamos!`;\n}\n\nreturn [{ json: { output } }];"
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000010",
+      "name": "Fallback Resposta (Resiliência)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "toolDescription": "Cancela um pedido ativo do cliente no sistema da loja. USE OBRIGATORIAMENTE sempre que o cliente solicitar cancelamento de um pedido. Nunca confirme cancelamento sem executar esta ferramenta e receber success: true.",
+        "method": "POST",
+        "url": "http://delivery-backend:3001/api/bot/pedidos/cancelar",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.BOT_API_KEY }}",
+              "valueProvider": "fieldValue"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json",
+              "valueProvider": "fieldValue"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "keypair",
+        "parametersBody": {
+          "values": [
+            {
+              "name": "telefoneCliente",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "numeroPedido",
+              "valueProvider": "modelOptional"
+            },
+            {
+              "name": "motivo",
+              "valueProvider": "modelOptional"
+            }
+          ]
+        },
+        "placeholderDefinitions": {
+          "values": [
+            {
+              "name": "telefoneCliente",
+              "type": "string",
+              "description": "Telefone do cliente com DDD (somente dígitos), exatamente igual ao telefone informado no contexto"
+            },
+            {
+              "name": "numeroPedido",
+              "type": "string",
+              "description": "Número do pedido a cancelar (ex: #008). Opcional se o cliente tiver apenas 1 pedido ativo."
+            },
+            {
+              "name": "motivo",
+              "type": "string",
+              "description": "Motivo do cancelamento informado pelo cliente (opcional)"
+            }
+          ]
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000011",
+      "name": "cancelar_pedido",
+      "type": "@n8n/n8n-nodes-langchain.toolHttpRequest",
+      "typeVersion": 1.1,
+      "position": [
+        1240,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-is-media-001",
+              "leftValue": "={{ $json.route }}",
+              "rightValue": "MEDIA",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000012",
+      "name": "É Mídia para Analisar?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        600,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "googlePalmApi",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.geminiPayload) }}",
+        "options": {
+          "timeout": 25000
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000013",
+      "name": "Analisar Mídia com Gemini",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        80
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "CONFIGURE_SUA_CREDENCIAL_GEMINI",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Interpreta resultado da análise multimodal do Gemini e aplica regras determinísticas de comprovante/foto de referência\nconst ctx = $('Filtrar e Normalizar Mensagem').first().json;\nconst rawRes = $input.first().json || {};\n\nconst apiBase = ($env.APP_API_URL || 'http://delivery-backend:3001').replace(/\\/$/, '');\nconst botKey = $env.BOT_API_KEY || '';\nconst evoBase = ($env.EVOLUTION_API_URL || 'http://delivery-evolution-api:8080').replace(/\\/$/, '');\nconst evoKey = $env.EVOLUTION_API_KEY || '';\n\nconst nomeLoja = ctx.loja?.nomeLoja || 'Nossa Loja';\nconst chavePix = ctx.loja?.chavePix || '';\nconst pctSinal = Number(ctx.loja?.percentualSinal ?? 50);\nconst nomeCliente = ctx.senderName || 'Cliente';\nconst pedido = ctx.pedidoPendente || null;\n\nconst fmtBRL = (v) => `R$ ${Number(v || 0).toFixed(2).replace('.', ',')}`;\n\nconst sendWa = async (textMsg) => {\n  await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${evoBase}/message/sendText/${encodeURIComponent(ctx.instance)}`,\n    headers: { apikey: evoKey, 'Content-Type': 'application/json' },\n    body: {\n      number: ctx.senderPhone,\n      options: { delay: 1100, presence: 'composing', linkPreview: false },\n      text: textMsg,\n    },\n    json: true,\n    timeout: 8000,\n  });\n};\n\nconst notifyPanel = async (payload) => {\n  try {\n    await this.helpers.httpRequest({\n      method: 'POST',\n      url: `${apiBase}/api/bot/media-alerta`,\n      headers: { 'x-api-key': botKey, 'Content-Type': 'application/json' },\n      body: {\n        telefone: ctx.senderPhone,\n        nome: nomeCliente,\n        legenda: ctx.userMessage || null,\n        ...payload,\n      },\n      json: true,\n      timeout: 5000,\n    });\n  } catch (e) {}\n};\n\n// Extrai JSON retornado pelo Gemini\nlet rawText = '';\ntry {\n  const parts = rawRes?.candidates?.[0]?.content?.parts || [];\n  rawText = parts.map((p) => p.text || '').join('\\n').trim();\n} catch (e) {}\n\nlet analise = null;\ntry {\n  const cleaned = rawText.replace(/^```json\\s*/i, '').replace(/^```\\s*/i, '').replace(/```\\s*$/i, '').trim();\n  analise = JSON.parse(cleaned);\n} catch (e) {\n  analise = null;\n}\n\nif (!analise || !analise.classificacao) {\n  // Fallback gracioso se a resposta não puder ser interpretada\n  await notifyPanel({\n    tipoMidia: ctx.hasDoc ? 'documento/comprovante' : 'imagem/comprovante',\n    categoria: 'MIDIA_GERAL',\n    resumo: 'Arquivo recebido; não foi possível classificar automaticamente. Confira no WhatsApp.',\n  });\n  await sendWa(\n    `Recebi seu arquivo aqui, ${nomeCliente}! Já encaminhei para nossa equipe da *${nomeLoja}* conferir e te dar retorno rapidinho.`\n  );\n  return [];\n}\n\nconst cls = String(analise.classificacao || '').toUpperCase().trim();\n\n// 1) FOTO DE REFERÊNCIA DE PRODUTO (bolo, doce, salgado, decoração...)\nif (cls === 'FOTO_REFERENCIA_PRODUTO') {\n  const desc = String(analise.descricaoProdutoReferencia || analise.resumoCurto || '').trim();\n  await notifyPanel({\n    tipoMidia: 'foto de referência de produto',\n    categoria: 'FOTO_REFERENCIA',\n    resumo: desc || 'Cliente enviou uma foto de referência de produto.',\n  });\n\n  if (ctx.userMessage && ctx.userMessage.trim().length > 0) {\n    // Encaminha para o AI Agent responder à legenda considerando a foto de referência\n    return [{\n      json: {\n        ...ctx,\n        userMessage: `[O cliente enviou uma foto de referência de produto${desc ? `: ${desc}` : ''}] ${ctx.userMessage}`,\n      },\n    }];\n  }\n\n  await sendWa(\n    `Que legal, ${nomeCliente}! Recebi sua foto de referência${desc ? ` (${desc})` : ''}! 📸✨\\n\\n` +\n    `Já avisei nossa equipe da *${nomeLoja}* para dar uma olhadinha. Me conta aqui por texto os detalhes que você gostaria (sabor, tamanho/quantidade e data desejada) que já te ajudo!`\n  );\n  return [];\n}\n\n// 2) COMPROVANTE DE AGENDAMENTO / NÃO CONCLUÍDO -> RECUSA\nif (cls === 'COMPROVANTE_AGENDADO') {\n  await sendWa(\n    `Oi, ${nomeCliente}! Analisei o arquivo que você enviou, mas ele parece ser um *agendamento* ou uma *tela antes da confirmação final* do pagamento, e não um comprovante concluído. 🙏\\n\\n` +\n    `Por favor, conclua o pagamento e envie o *comprovante definitivo* (já efetuado/realizado) para darmos sequência ao seu pedido!`\n  );\n  return [];\n}\n\n// 3) COMPROVANTE ILEGÍVEL -> RECUSA\nif (cls === 'COMPROVANTE_ILEGIVEL') {\n  await sendWa(\n    `Oi, ${nomeCliente}! Recebi seu arquivo, mas não consegui ler as informações do comprovante com clareza (pode estar borrado, cortado ou escuro). 😅\\n\\n` +\n    `Poderia enviar um novo print ou foto bem nítida mostrando o *valor*, a *data* e o *destinatário*, por favor?`\n  );\n  return [];\n}\n\n// 4) NÃO É COMPROVANTE -> RECUSA\nif (cls === 'NAO_COMPROVANTE' || !analise.ehComprovante) {\n  const motivo = String(analise.motivoRecusa || '').trim();\n  await sendWa(\n    `Oi, ${nomeCliente}! Analisei o arquivo que você enviou, mas ele *não parece ser um comprovante de pagamento*${motivo ? ` (${motivo})` : ''}. 😊\\n\\n` +\n    `Se você estiver enviando o comprovante do seu pedido, por favor encaminhe o *print ou PDF oficial do comprovante* gerado pelo banco. Se precisar de outra ajuda, é só me escrever por texto!`\n  );\n  return [];\n}\n\n// 5) COMPROVANTE VÁLIDO -> CONFERÊNCIA DETERMINÍSTICA RIGOROSA DE CHAVE PIX, BANCO DESTINO E VALOR\nconst valorRaw = Number(analise.valor);\nconst temValor = Number.isFinite(valorRaw) && valorRaw > 0;\nconst valorFmt = temValor ? fmtBRL(valorRaw) : null;\nconst destinatarioNome = String(analise.destinatarioNome || '').trim() || null;\nconst destinatarioChave = String(analise.destinatarioChave || '').trim() || null;\nconst bancoDestino = String(analise.bancoDestino || analise.banco || '').trim() || null;\nconst destinatario = destinatarioNome || destinatarioChave || null;\nconst dataHoraComp = String(analise.dataHora || '').trim() || null;\nconst bancoPixOficial = String(ctx.loja?.bancoPix || '').trim();\n\nconst normStr = (s) => String(s || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toLowerCase().trim();\nconst onlyDigits = (s) => String(s || '').replace(/\\D/g, '');\n\n// Comparação determinística de Chave Pix (NUNCA permite chave diferente mesmo sendo do mesmo beneficiário!)\nconst keysMatch = (expectedRaw, foundRaw) => {\n  const exp = normStr(expectedRaw);\n  const fnd = normStr(foundRaw);\n  if (!exp || !fnd) return false;\n  if (exp === fnd) return true;\n\n  const expIsEmail = exp.includes('@');\n  const fndIsEmail = fnd.includes('@');\n  if (expIsEmail || fndIsEmail) {\n    // Se uma é e-mail e a outra não é (ou são e-mails diferentes), são chaves DIFERENTES!\n    return expIsEmail && fndIsEmail && exp === fnd;\n  }\n\n  // UUID / chave aleatória\n  const expIsUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(exp);\n  const fndIsUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(fnd);\n  if (expIsUuid || fndIsUuid) {\n    return exp === fnd;\n  }\n\n  // Telefone, CPF ou CNPJ (compara dígitos, tratando prefixo 55 em telefone e máscara *** em CPF)\n  const expD = onlyDigits(exp);\n  const fndD = onlyDigits(fnd);\n  if (expD.length >= 10 && fndD.length >= 6) {\n    if (expD === fndD) return true;\n    const expNo55 = expD.startsWith('55') && expD.length >= 12 ? expD.slice(2) : expD;\n    const fndNo55 = fndD.startsWith('55') && fndD.length >= 12 ? fndD.slice(2) : fndD;\n    if (expNo55 === fndNo55) return true;\n    // CPF mascarado no comprovante (ex.: ***.456.789-** -> 6 dígitos centrais) só bate se a chave oficial for CPF de 11 dígitos\n    if (expD.length === 11 && fnd.includes('*') && fndD.length === 6 && expD.slice(3, 9) === fndD) {\n      return true;\n    }\n  }\n  return false;\n};\n\n// Comparação inteligente de Banco / Instituição Destino (com aliases brasileiros)\nconst canonicalBank = (raw) => {\n  const s = normStr(raw);\n  if (!s) return '';\n  if (s.includes('nubank') || s.includes('nu pagamentos') || s.includes('nu financeira')) return 'nubank';\n  if (s.includes('mercado pago') || s.includes('mercadopago') || s.includes('mercado livre')) return 'mercadopago';\n  if (s.includes('itau') || s.includes('unibanco')) return 'itau';\n  if (s.includes('banco do brasil') || s === 'bb' || s.includes('bb s.a')) return 'bancodobrasil';\n  if (s.includes('caixa') || s.includes('cef')) return 'caixa';\n  if (s.includes('bradesco')) return 'bradesco';\n  if (s.includes('santander')) return 'santander';\n  if (s.includes('inter')) return 'inter';\n  if (s.includes('picpay')) return 'picpay';\n  if (s.includes('pagbank') || s.includes('pagseguro')) return 'pagbank';\n  if (s.includes('c6')) return 'c6';\n  if (s.includes('sicredi')) return 'sicredi';\n  if (s.includes('sicoob')) return 'sicoob';\n  if (s.includes('btg')) return 'btg';\n  if (s.includes('stone')) return 'stone';\n  if (s.includes('banpara')) return 'banpara';\n  if (s.includes('banrisul')) return 'banrisul';\n  if (s.includes('safra')) return 'safra';\n  if (s.includes('original')) return 'original';\n  if (s.includes('neon')) return 'neon';\n  if (s.includes('next')) return 'next';\n  if (s.includes('cora')) return 'cora';\n  if (s.includes('asaas')) return 'asaas';\n  if (s.includes('infinitepay') || s.includes('cloudwalk')) return 'infinitepay';\n  if (s.includes('sumup')) return 'sumup';\n  return s.replace(/[^a-z0-9]/g, '');\n};\n\nconst alertas = [];\nconst avisosCliente = [];\n\n// 1) Verificação estrita de Chave Pix\nlet chavePixDivergente = false;\nlet chaveNaoVisivel = false;\nif (chavePix) {\n  if (destinatarioChave) {\n    if (!keysMatch(chavePix, destinatarioChave)) {\n      chavePixDivergente = true;\n    }\n  } else {\n    chaveNaoVisivel = true;\n  }\n}\nif (analise.chavePixDivergente) {\n  chavePixDivergente = true;\n}\n\n// 2) Verificação estrita de Banco / Instituição Destino (pega casos onde o comprovante omite a chave Pix, ex.: Mercado Pago/Nubank)\nlet bancoDestinoDivergente = false;\nif (bancoPixOficial && bancoDestino) {\n  const cExp = canonicalBank(bancoPixOficial);\n  const cFnd = canonicalBank(bancoDestino);\n  if (cExp && cFnd && cExp !== cFnd && !cExp.includes(cFnd) && !cFnd.includes(cExp)) {\n    bancoDestinoDivergente = true;\n  }\n}\nif (analise.bancoDestinoDivergente) {\n  bancoDestinoDivergente = true;\n}\n\n// 3) Verificação de Destinatário geral\nconst destDivergenteGeral = Boolean(analise.destinatarioDivergente) && !chavePixDivergente && !bancoDestinoDivergente;\n\n// 4) Verificação de Valor abaixo do sinal esperado\nlet valorMenorQueSinal = false;\nif (pedido && temValor && pedido.statusPagamento === 'PENDENTE' && Number(pedido.valorSinal || 0) > 0) {\n  const sinalEsperado = Number(pedido.valorSinal);\n  if (valorRaw < sinalEsperado - 0.05) {\n    valorMenorQueSinal = true;\n    const falta = Math.max(0, Math.round((sinalEsperado - valorRaw) * 100) / 100);\n    alertas.push(\n      `Valor abaixo do sinal de ${pctSinal}%: recebido ${fmtBRL(valorRaw)}, esperado ${fmtBRL(sinalEsperado)} (faltam ${fmtBRL(falta)}).`\n    );\n    avisosCliente.push(\n      `⚠️ *Valor abaixo do sinal:* o comprovante mostra *${fmtBRL(valorRaw)}*, mas o sinal de *${pctSinal}%* do pedido *${pedido.numero}* é de *${fmtBRL(sinalEsperado)}* (faltando *${fmtBRL(falta)}*).`\n    );\n  }\n}\n\nif (chavePixDivergente) {\n  alertas.push(\n    `Chave Pix DIVERGENTE! No comprovante: \"${destinatarioChave || 'outra chave'}\" | Oficial da loja: \"${chavePix}\"${bancoDestino ? ` (Banco destino: ${bancoDestino})` : ''}.`\n  );\n  avisosCliente.push(\n    `❌ *Chave Pix diferente da cadastrada:* o comprovante indica pagamento para *${destinatarioChave || 'outra chave'}*, mas a chave Pix oficial da *${nomeLoja}* é *${chavePix}*${bancoPixOficial ? ` (${bancoPixOficial})` : ''}.`\n  );\n}\n\nif (bancoDestinoDivergente) {\n  alertas.push(\n    `Banco destino DIVERGENTE! No comprovante: \"${bancoDestino}\" | Banco oficial da chave Pix: \"${bancoPixOficial}\" (mesmo titular pode ter outra conta!).`\n  );\n  avisosCliente.push(\n    `❌ *Instituição/conta diferente da oficial:* o comprovante foi enviado para *${bancoDestino}*, mas a chave Pix oficial da *${nomeLoja}* (*${chavePix}*) está cadastrada em *${bancoPixOficial}*.`\n  );\n}\n\nif (destDivergenteGeral) {\n  const motivoDest = String(analise.motivoDestinatarioDivergente || '').trim();\n  alertas.push(\n    `Destinatário divergente: ${destinatario || 'outro recebedor'}${motivoDest ? ` (${motivoDest})` : ''}.`\n  );\n  avisosCliente.push(\n    `❌ *Destinatário diferente:* o recebedor exibido${destinatario ? ` (*${destinatario}*)` : ''} não corresponde aos dados oficiais da *${nomeLoja}*` +\n    (chavePix ? ` (Chave Pix: *${chavePix}*).` : '.')\n  );\n}\n\n// Se o comprovante NÃO mostra a chave Pix E a loja ainda não configurou bancoPix, não aprova às cegas — sinaliza conferência obrigatória!\nconst precisaConferenciaChave = chaveNaoVisivel && !bancoPixOficial && !chavePixDivergente && !bancoDestinoDivergente && !destDivergenteGeral;\nif (precisaConferenciaChave) {\n  alertas.push(\n    `Chave Pix não exibida no comprovante${bancoDestino ? ` (Banco destino: ${bancoDestino})` : ''}. Confira se caiu na conta oficial (${chavePix}). Dica: cadastre o \"Banco da Chave Pix\" em Configurações para bloqueio automático.`\n  );\n}\n\nconst bloqueioConta = chavePixDivergente || bancoDestinoDivergente || destDivergenteGeral;\nconst temDivergencia = bloqueioConta || valorMenorQueSinal || precisaConferenciaChave;\n\nawait notifyPanel({\n  tipoMidia: temDivergencia ? 'comprovante com divergência' : 'comprovante de pagamento',\n  categoria: temDivergencia ? 'COMPROVANTE_ALERTA' : 'COMPROVANTE_VALIDO',\n  valorIdentificado: temValor ? valorRaw : null,\n  pedidoNumero: pedido?.numero || null,\n  destinatario: [destinatario, bancoDestino].filter(Boolean).join(' • ') || null,\n  dataHoraComprovante: dataHoraComp,\n  alertas,\n  resumo: bloqueioConta\n    ? 'COMPROVANTE RECUSADO PELO BOT — Chave Pix ou conta destino diferente da oficial da loja!'\n    : valorMenorQueSinal\n    ? 'Comprovante com valor abaixo do sinal esperado — conferir no extrato.'\n    : precisaConferenciaChave\n    ? `Comprovante de ${valorFmt || '?'} sem chave Pix visível${bancoDestino ? ` (${bancoDestino})` : ''} — conferir no extrato da conta oficial.`\n    : `Comprovante válido identificado${valorFmt ? ` (${valorFmt})` : ''}. Confira no extrato bancário e confirme o pagamento no pedido.`,\n});\n\nif (bloqueioConta) {\n  const msgRecusaConta =\n    `Oi, ${nomeCliente}! Analisei o comprovante${valorFmt ? ` de *${valorFmt}*` : ''}, mas *não pude validá-lo automaticamente*:\\n\\n` +\n    `${avisosCliente.join('\\n\\n')}\\n\\n` +\n    `Mesmo que o nome do beneficiário seja parecido ou igual, só podemos confirmar pagamentos enviados exatamente para a *chave Pix oficial da loja*` +\n    (chavePix ? ` (*${chavePix}*${bancoPixOficial ? ` — ${bancoPixOficial}` : ''})` : '') +\n    `.\\n\\nPor favor, verifique o comprovante enviado ou fale com nossa equipe para conferir!`;\n  await sendWa(msgRecusaConta);\n} else if (valorMenorQueSinal) {\n  const msgValorMenor =\n    `Oi, ${nomeCliente}! Recebi seu comprovante${valorFmt ? ` de *${valorFmt}*` : ''}${pedido ? ` referente ao pedido *${pedido.numero}*` : ''}, mas identifiquei um ponto de atenção:\\n\\n` +\n    `${avisosCliente.join('\\n\\n')}\\n\\n` +\n    `Já avisei nossa equipe da *${nomeLoja}* para conferir também. Se precisar enviar um pagamento complementar, pode mandar o comprovante por aqui mesmo!`;\n  await sendWa(msgValorMenor);\n} else if (precisaConferenciaChave) {\n  const msgConferencia =\n    `Recebi seu comprovante${valorFmt ? ` de *${valorFmt}*` : ''}${pedido ? ` referente ao pedido *${pedido.numero}*` : ''}, ${nomeCliente}! 🔎\\n\\n` +\n    `Como esse comprovante não exibe a chave Pix de destino${bancoDestino ? ` (mostra apenas *${bancoDestino}*)` : ''}, encaminhei para nossa equipe da *${nomeLoja}* confirmar manualmente se o valor caiu na conta oficial (*${chavePix}*).\\n\\n` +\n    `Assim que confirmarmos no extrato, te aviso por aqui!`;\n  await sendWa(msgConferencia);\n} else {\n  const msgOk =\n    `Recebi seu comprovante de pagamento${valorFmt ? ` no valor de *${valorFmt}*` : ''}${pedido ? ` referente ao pedido *${pedido.numero}*` : ''}, ${nomeCliente}! ✅\\n\\n` +\n    `Já encaminhei para nossa equipe da *${nomeLoja}* conferir no extrato bancário e confirmar seu pedido rapidinho! Assim que validarmos, você receberá a confirmação por aqui.`;\n  await sendWa(msgOk);\n}\n\nreturn [];"
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000014",
+      "name": "Processar Validação da Mídia",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Fallback de resiliência caso o Gemini esteja temporariamente indisponível ao analisar uma mídia\nconst ctx = $('Filtrar e Normalizar Mensagem').first().json;\nconst apiBase = ($env.APP_API_URL || 'http://delivery-backend:3001').replace(/\\/$/, '');\nconst botKey = $env.BOT_API_KEY || '';\nconst evoBase = ($env.EVOLUTION_API_URL || 'http://delivery-evolution-api:8080').replace(/\\/$/, '');\nconst evoKey = $env.EVOLUTION_API_KEY || '';\nconst nomeLoja = ctx.loja?.nomeLoja || 'Nossa Loja';\nconst nomeCliente = ctx.senderName || 'Cliente';\n\ntry {\n  await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${apiBase}/api/bot/media-alerta`,\n    headers: { 'x-api-key': botKey, 'Content-Type': 'application/json' },\n    body: {\n      telefone: ctx.senderPhone,\n      nome: nomeCliente,\n      tipoMidia: ctx.hasDoc ? 'documento/comprovante' : 'imagem/comprovante',\n      categoria: 'MIDIA_GERAL',\n      legenda: ctx.userMessage || null,\n      resumo: 'Arquivo recebido (análise automática indisponível no momento — confira no WhatsApp).',\n    },\n    json: true,\n    timeout: 4000,\n  });\n} catch (e) {}\n\ntry {\n  await this.helpers.httpRequest({\n    method: 'POST',\n    url: `${evoBase}/message/sendText/${encodeURIComponent(ctx.instance)}`,\n    headers: { apikey: evoKey, 'Content-Type': 'application/json' },\n    body: {\n      number: ctx.senderPhone,\n      options: { delay: 1000, presence: 'composing', linkPreview: false },\n      text: `Recebi seu arquivo aqui, ${nomeCliente}! Já avisei nossa equipe da *${nomeLoja}* para conferir e dar retorno rapidinho. Se precisar de mais alguma coisa, pode me escrever por texto!`,\n    },\n    json: true,\n    timeout: 8000,\n  });\n} catch (e) {}\n\nreturn [];"
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000015",
+      "name": "Fallback Mídia (Resiliência)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        980,
+        180
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Evolution API": {
+      "main": [
+        [
+          {
+            "node": "Filtrar e Normalizar Mensagem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filtrar e Normalizar Mensagem": {
+      "main": [
+        [
+          {
+            "node": "É Mídia para Analisar?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent - Atendente Virtual",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Buffer Memory por Telefone": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Agent - Atendente Virtual",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "consultar_catalogo": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent - Atendente Virtual",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "registrar_pedido": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent - Atendente Virtual",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent - Atendente Virtual": {
+      "main": [
+        [
+          {
+            "node": "Enviar Resposta WhatsApp (Evolution API)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fallback Resposta (Resiliência)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fallback Resposta (Resiliência)": {
+      "main": [
+        [
+          {
+            "node": "Enviar Resposta WhatsApp (Evolution API)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "É Mídia para Analisar?": {
+      "main": [
+        [
+          {
+            "node": "Analisar Mídia com Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI Agent - Atendente Virtual",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analisar Mídia com Gemini": {
+      "main": [
+        [
+          {
+            "node": "Processar Validação da Mídia",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fallback Mídia (Resiliência)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Processar Validação da Mídia": {
+      "main": [
+        [
+          {
+            "node": "AI Agent - Atendente Virtual",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "cancelar_pedido": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent - Atendente Virtual",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "staticData": null,
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "nodeGroups": [],
+  "pinData": {},
+  "tags": []
+}

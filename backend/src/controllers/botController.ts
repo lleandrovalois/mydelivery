@@ -1,25 +1,90 @@
 import { Request, Response } from 'express';
 import { prisma } from '../db.js';
 import { sseService } from '../services/sseService.js';
+import { isGlobalBotPaused } from './settingsController.js';
+import {
+  buildExactPhoneVariants,
+  cleanAddressText,
+  computeDeposit,
+  createOrderWithUniqueNumber,
+  extractOrderNumberInt,
+  getClientRecentAddresses,
+  isValidDeliveryAddress,
+  normalizeText,
+  parseTaxasPorBairro,
+  recordClientAddress,
+  resolveDeliveryFee,
+} from '../utils/orderHelpers.js';
 
 function normalizePhone(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return digits;
+  return String(phone || '').replace(/\D/g, '');
+}
+
+function formatNowBr(): string {
+  return new Intl.DateTimeFormat('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date());
 }
 
 export const botController = {
-  /**
-   * GET /api/bot/catalogo
-   * Retorna apenas os produtos com status ativo = true, agrupados por categoria
-   */
+  async getConfiguracoes(_req: Request, res: Response) {
+    try {
+      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+      const botPausado = isGlobalBotPaused(settings);
+      return res.json({
+        nomeLoja: settings?.nomeLoja || 'Minha Loja Delivery',
+        nomeAtendenteBot: settings?.nomeAtendenteBot || 'Ana',
+        telefoneLoja: settings?.telefoneLoja || '',
+        chavePix: settings?.chavePix || '',
+        bancoPix: settings?.bancoPix || '',
+        taxaEntregaPadrao: settings?.taxaEntregaPadrao ?? 12.0,
+        percentualSinal: settings?.percentualSinal ?? 50.0,
+        taxasPorBairro: parseTaxasPorBairro(settings?.taxasPorBairro),
+        horarioFuncionamento: settings?.horarioFuncionamento || 'Segunda a Sábado, das 08h às 19h',
+        antecedenciaMinimaHoras: settings?.antecedenciaMinimaHoras ?? 24,
+        mensagemBoasVindasBot: settings?.mensagemBoasVindasBot || '',
+        botPausado,
+        botPausadoGlobal: Boolean(settings?.botPausadoGlobal),
+        botPausadoAte: settings?.botPausadoAte || null,
+      });
+    } catch (error) {
+      console.error('Erro ao buscar configurações do bot:', error);
+      return res.status(500).json({ error: 'Erro ao consultar configurações da loja' });
+    }
+  },
+
   async getCatalogo(req: Request, res: Response) {
     try {
-      const produtos = await prisma.product.findMany({
-        where: { ativo: true },
-        orderBy: [{ categoria: 'asc' }, { nome: 'asc' }],
-      });
+      const categoriaQuery = typeof req.query.categoria === 'string' ? req.query.categoria.trim() : '';
 
-      // Agrupar por categoria
+      const [todosAtivos, settings] = await Promise.all([
+        prisma.product.findMany({
+          where: { ativo: true },
+          orderBy: [{ categoria: 'asc' }, { nome: 'asc' }],
+        }),
+        prisma.storeSettings.findUnique({ where: { id: 'default' } }),
+      ]);
+
+      let produtos = todosAtivos;
+      if (categoriaQuery) {
+        const normQuery = normalizeText(categoriaQuery);
+        const filtrados = todosAtivos.filter(
+          (p) =>
+            normalizeText(p.categoria).includes(normQuery) ||
+            normalizeText(p.nome).includes(normQuery) ||
+            normalizeText(p.descricao || '').includes(normQuery)
+        );
+        // Se o filtro encontrar resultados, usa filtrados; senão retorna todo o catálogo para o bot ajudar o cliente
+        if (filtrados.length > 0) {
+          produtos = filtrados;
+        }
+      }
+
       const categoriasMap: Record<string, any[]> = {};
       produtos.forEach((prod) => {
         if (!categoriasMap[prod.categoria]) {
@@ -41,9 +106,17 @@ export const botController = {
       }));
 
       return res.json({
+        loja: {
+          nomeLoja: settings?.nomeLoja || 'Minha Loja Delivery',
+          taxaEntregaPadrao: settings?.taxaEntregaPadrao ?? 12.0,
+          taxasPorBairro: parseTaxasPorBairro(settings?.taxasPorBairro),
+          percentualSinal: settings?.percentualSinal ?? 50.0,
+          horarioFuncionamento: settings?.horarioFuncionamento || '',
+          antecedenciaMinimaHoras: settings?.antecedenciaMinimaHoras ?? 24,
+        },
         totalProdutos: produtos.length,
         categorias: catalogoAgrupado,
-        produtos, // Também lista plana para fácil busca
+        produtos,
       });
     } catch (error) {
       console.error('Erro ao buscar catálogo do bot:', error);
@@ -51,10 +124,6 @@ export const botController = {
     }
   },
 
-  /**
-   * GET /api/bot/cliente/:telefone
-   * Consulta cliente por telefone normalizado
-   */
   async getCliente(req: Request, res: Response) {
     try {
       const { telefone } = req.params;
@@ -62,52 +131,90 @@ export const botController = {
         return res.status(400).json({ error: 'Telefone é obrigatório' });
       }
 
-      const cleanPhone = normalizePhone(telefone);
-      // Tenta achar com ou sem código 55
-      const phoneWithoutCountry = cleanPhone.startsWith('55') ? cleanPhone.slice(2) : cleanPhone;
-      const phoneWithCountry = cleanPhone.startsWith('55') ? cleanPhone : `55${cleanPhone}`;
+      const variants = buildExactPhoneVariants(telefone);
+      if (variants.length === 0) {
+        return res.status(400).json({ error: 'Telefone inválido' });
+      }
 
-      const client = await prisma.client.findFirst({
-        where: {
-          OR: [
-            { telefone: cleanPhone },
-            { telefone: phoneWithoutCountry },
-            { telefone: phoneWithCountry },
-          ],
-        },
-        include: {
-          orders: {
-            orderBy: { createdAt: 'desc' },
-            take: 3,
-            select: {
-              id: true,
-              numero: true,
-              status: true,
-              total: true,
-              createdAt: true,
+      const [client, settings] = await Promise.all([
+        prisma.client.findFirst({
+          where: { telefone: { in: variants } },
+          include: {
+            _count: { select: { orders: true } },
+            enderecos: {
+              orderBy: { lastUsedAt: 'desc' },
+              take: 5,
+            },
+            orders: {
+              orderBy: { createdAt: 'desc' },
+              take: 5,
+              include: {
+                itens: {
+                  select: {
+                    nomeProduto: true,
+                    quantidade: true,
+                    unidade: true,
+                  },
+                },
+              },
             },
           },
-        },
-      });
+        }),
+        prisma.storeSettings.findUnique({ where: { id: 'default' } }),
+      ]);
+
+      const globalPaused = isGlobalBotPaused(settings);
 
       if (!client) {
         return res.json({
           existe: false,
+          botPaused: globalPaused,
+          botPausedGlobal: globalPaused,
+          botPausedUntil: globalPaused ? (settings?.botPausadoAte || null) : null,
           mensagem: 'Cliente não encontrado',
         });
       }
 
+      const now = new Date();
+      const clientPaused = Boolean(client.botPausedUntil && client.botPausedUntil > now);
+      const botPaused = globalPaused || clientPaused;
+      const enderecosRecentes = await getClientRecentAddresses(client.id, client.endereco, 5);
+
+      const ultimosPedidos = client.orders.map((o) => ({
+        id: o.id,
+        numero: o.numero,
+        status: o.status,
+        statusPagamento: o.statusPagamento,
+        formaPagamento: o.formaPagamento,
+        tipoEntrega: o.tipoEntrega,
+        enderecoEntrega: o.enderecoEntrega || client.endereco || null,
+        dataHoraEntrega: o.dataHoraEntrega,
+        total: o.total,
+        valorSinal: o.valorSinal,
+        createdAt: o.createdAt,
+        itens: o.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`),
+      }));
+
+      const pedidosAtivos = ultimosPedidos.filter(
+        (o) => o.status !== 'CONCLUIDO' && o.status !== 'CANCELADO'
+      );
+
       return res.json({
         existe: true,
+        botPaused,
+        botPausedGlobal: globalPaused,
+        botPausedUntil: clientPaused ? client.botPausedUntil : (globalPaused ? (settings?.botPausadoAte || null) : null),
         cliente: {
           id: client.id,
           nome: client.nome,
           telefone: client.telefone,
-          ultimoEndereco: client.endereco,
+          ultimoEndereco: enderecosRecentes[0] || client.endereco || null,
+          enderecosRecentes,
           bairro: client.bairro,
           cidade: client.cidade,
-          totalPedidos: client.orders.length,
-          ultimosPedidos: client.orders,
+          totalPedidos: client._count?.orders ?? client.orders.length,
+          ultimosPedidos,
+          pedidosAtivos,
         },
       });
     } catch (error) {
@@ -116,160 +223,325 @@ export const botController = {
     }
   },
 
-  /**
-   * POST /api/bot/pedidos
-   * Recebe pedido gerado pelo n8n / bot WhatsApp
-   */
-  async criarPedido(req: Request, res: Response) {
+  async pausarBotCliente(req: Request, res: Response) {
+    try {
+      const { telefone } = req.params;
+      const minutosRaw = Number(req.body?.minutos ?? 45);
+      const minutos = Number.isFinite(minutosRaw) ? Math.min(1440, Math.max(0, minutosRaw)) : 45;
+
+      const cleanPhone = normalizePhone(telefone);
+      if (cleanPhone.length < 10) {
+        return res.status(400).json({ error: 'Telefone inválido' });
+      }
+
+      const variants = buildExactPhoneVariants(cleanPhone);
+      const pauseUntil = minutos > 0 ? new Date(Date.now() + minutos * 60 * 1000) : null;
+
+      let client = await prisma.client.findFirst({ where: { telefone: { in: variants } } });
+      if (client) {
+        client = await prisma.client.update({
+          where: { id: client.id },
+          data: { botPausedUntil: pauseUntil },
+        });
+      } else if (minutos > 0) {
+        client = await prisma.client.create({
+          data: {
+            nome: String(req.body?.nome || 'Cliente WhatsApp').trim(),
+            telefone: cleanPhone,
+            botPausedUntil: pauseUntil,
+          },
+        });
+      }
+
+      return res.json({
+        success: true,
+        botPaused: Boolean(pauseUntil),
+        botPausedUntil: pauseUntil,
+      });
+    } catch (error) {
+      console.error('Erro ao pausar bot para cliente:', error);
+      return res.status(500).json({ error: 'Erro ao atualizar pausa do bot' });
+    }
+  },
+
+  async registrarAlertaMidia(req: Request, res: Response) {
     try {
       const {
+        telefone,
+        nome,
+        tipoMidia,
+        legenda,
+        categoria,
+        valorIdentificado,
+        pedidoNumero,
+        destinatario,
+        dataHoraComprovante,
+        alertas,
+        resumo,
+      } = req.body || {};
+
+      const valorNum =
+        valorIdentificado !== undefined && valorIdentificado !== null && Number.isFinite(Number(valorIdentificado))
+          ? Number(valorIdentificado)
+          : null;
+
+      const payload = {
+        telefone: normalizePhone(telefone || ''),
+        nome: String(nome || 'Cliente').trim(),
+        tipoMidia: String(tipoMidia || 'midia'),
+        legenda: legenda ? String(legenda).trim() : null,
+        categoria: categoria ? String(categoria).trim() : 'MIDIA_GERAL',
+        valorIdentificado: valorNum,
+        pedidoNumero: pedidoNumero ? String(pedidoNumero).trim() : null,
+        destinatario: destinatario ? String(destinatario).trim() : null,
+        dataHoraComprovante: dataHoraComprovante ? String(dataHoraComprovante).trim() : null,
+        alertas: Array.isArray(alertas) ? alertas.map((a: any) => String(a)) : [],
+        resumo: resumo ? String(resumo).trim() : null,
+        timestamp: new Date().toISOString(),
+      };
+      sseService.broadcast('WHATSAPP_MEDIA', payload);
+      return res.json({ success: true, alerted: true });
+    } catch (error) {
+      console.error('Erro ao registrar alerta de mídia:', error);
+      return res.status(500).json({ error: 'Erro ao emitir alerta de mídia' });
+    }
+  },
+
+  async criarPedido(req: Request, res: Response) {
+    try {
+      const isAdminSimulator = req.path.includes('simular-bot');
+      const {
         cliente,
+        nomeCliente,
+        telefoneCliente,
+        enderecoEntrega,
         tipoEntrega = 'ENTREGA',
         dataHoraEntrega,
         itens,
-        taxaEntrega = 0,
+        taxaEntrega,
         formaPagamento = 'PIX',
         observacoesGerais = '',
         origem = 'WHATSAPP_BOT',
       } = req.body;
 
-      if (!cliente || !cliente.nome || !cliente.telefone) {
+      const clienteFinal = cliente || {
+        nome: nomeCliente,
+        telefone: telefoneCliente,
+        endereco: enderecoEntrega,
+      };
+
+      if (!clienteFinal || !clienteFinal.nome || !clienteFinal.telefone) {
         return res.status(400).json({
           error: 'Dados do cliente inválidos. Nome e telefone são obrigatórios.',
         });
       }
 
-      if (!itens || !Array.isArray(itens) || itens.length === 0) {
+      const cleanPhone = normalizePhone(clienteFinal.telefone);
+      if (cleanPhone.length < 10) {
         return res.status(400).json({
-          error: 'O pedido deve conter pelo menos 1 item.',
+          error: 'Telefone do cliente inválido (informe DDD + número).',
         });
       }
 
-      const cleanPhone = normalizePhone(cliente.telefone);
+      let itensList = itens;
+      if (typeof itens === 'string') {
+        try {
+          itensList = JSON.parse(itens);
+        } catch {
+          itensList = [{ nome: itens, quantidade: 1 }];
+        }
+      }
 
-      // 1. Cadastra ou atualiza o cliente
+      if (!Array.isArray(itensList)) {
+        if (typeof itensList === 'object' && itensList !== null) {
+          itensList = [itensList];
+        } else {
+          itensList = [{ nome: String(itensList || ''), quantidade: 1 }];
+        }
+      }
+
+      if (itensList.length === 0) {
+        return res.status(400).json({ error: 'O pedido deve conter ao menos um item.' });
+      }
+
+      const [todosProdutos, settings] = await Promise.all([
+        prisma.product.findMany({ where: { ativo: true } }),
+        prisma.storeSettings.findUnique({ where: { id: 'default' } }),
+      ]);
+
+      // Valida itens estritamente contra o catálogo ativo (evita alucinação ou preço R$ 0 via prompt injection)
+      let subtotalCalculado = 0;
+      const orderItemsData: any[] = [];
+      const unmatchedItems: string[] = [];
+
+      for (const item of itensList) {
+        const rawQtd = Number(item.quantidade);
+        const qtd = Number.isFinite(rawQtd) && rawQtd > 0 && rawQtd <= 1000 ? rawQtd : 1;
+        const queryTerm = normalizeText(item.produtoId || item.nome || '');
+
+        let matchedProduct = todosProdutos.find(
+          (p) => p.id.toLowerCase() === queryTerm || normalizeText(p.nome) === queryTerm
+        );
+
+        if (!matchedProduct && queryTerm.length >= 3) {
+          matchedProduct = todosProdutos.find(
+            (p) => normalizeText(p.nome).includes(queryTerm) || queryTerm.includes(normalizeText(p.nome))
+          );
+        }
+
+        if (!matchedProduct) {
+          unmatchedItems.push(String(item.nome || item.produtoId || 'Item desconhecido'));
+          continue;
+        }
+
+        const precoUnitario = matchedProduct.preco;
+        const itemSubtotal = Math.round(precoUnitario * qtd * 100) / 100;
+        subtotalCalculado = Math.round((subtotalCalculado + itemSubtotal) * 100) / 100;
+
+        orderItemsData.push({
+          produtoId: matchedProduct.id,
+          nomeProduto: matchedProduct.nome,
+          unidade: matchedProduct.unidade,
+          precoUnitario,
+          quantidade: qtd,
+          subtotal: itemSubtotal,
+          observacao: item.observacao ? String(item.observacao).trim() : null,
+        });
+      }
+
+      if (unmatchedItems.length > 0 || orderItemsData.length === 0) {
+        return res.status(400).json({
+          error: 'Um ou mais itens informados não foram encontrados no catálogo ativo.',
+          itensNaoEncontrados: unmatchedItems,
+          produtosDisponiveis: todosProdutos.map((p) => `${p.nome} (${p.unidade}) - R$ ${p.preco.toFixed(2)}`),
+        });
+      }
+
+      // Cadastro/atualização do cliente com variantes exatas de telefone
+      const phoneVariants = buildExactPhoneVariants(cleanPhone);
       let clientRecord = await prisma.client.findFirst({
-        where: {
-          OR: [
-            { telefone: cleanPhone },
-            { telefone: cleanPhone.startsWith('55') ? cleanPhone.slice(2) : cleanPhone },
-          ],
-        },
+        where: { telefone: { in: phoneVariants } },
       });
+
+      const tipoNorm = String(tipoEntrega || 'ENTREGA').toUpperCase() === 'RETIRADA' ? 'RETIRADA' : 'ENTREGA';
+      let enderecoLimpo = cleanAddressText(clienteFinal.endereco);
+
+      // Safeguard: se o bot enviar apenas o índice ("1".."5") da lista de endereços recentes, resolve automaticamente
+      if (tipoNorm === 'ENTREGA' && clientRecord && /^#?[1-5]$/.test(enderecoLimpo)) {
+        const idx = parseInt(enderecoLimpo.replace(/\D/g, ''), 10) - 1;
+        const recent = await getClientRecentAddresses(clientRecord.id, clientRecord.endereco, 5);
+        if (recent[idx]) {
+          enderecoLimpo = recent[idx];
+        }
+      }
+
+      const temEnderecoValido = tipoNorm === 'ENTREGA' && isValidDeliveryAddress(enderecoLimpo);
 
       if (clientRecord) {
         clientRecord = await prisma.client.update({
           where: { id: clientRecord.id },
           data: {
-            nome: cliente.nome || clientRecord.nome,
-            endereco: cliente.endereco || clientRecord.endereco,
+            nome: String(clienteFinal.nome).trim() || clientRecord.nome,
           },
         });
       } else {
         clientRecord = await prisma.client.create({
           data: {
-            nome: cliente.nome,
+            nome: String(clienteFinal.nome).trim(),
             telefone: cleanPhone,
-            endereco: cliente.endereco || null,
+            endereco: temEnderecoValido ? enderecoLimpo : null,
           },
         });
       }
 
-      // 2. Busca catálogo de produtos para validação e preços atuais
-      const todosProdutos = await prisma.product.findMany();
-
-      // 3. Monta itens do pedido calculando valores corretos
-      let subtotalCalculado = 0;
-      const orderItemsData: any[] = [];
-
-      for (const item of itens) {
-        const qtd = Number(item.quantidade) || 1;
-        const queryTerm = (item.produtoId || item.nome || '').toLowerCase().trim();
-
-        // Tenta encontrar por ID ou por Nome
-        let matchedProduct = todosProdutos.find(
-          (p) => p.id.toLowerCase() === queryTerm || p.nome.toLowerCase() === queryTerm
-        );
-
-        // Se não achou exato, tenta substring do nome
-        if (!matchedProduct && queryTerm) {
-          matchedProduct = todosProdutos.find((p) =>
-            p.nome.toLowerCase().includes(queryTerm) || queryTerm.includes(p.nome.toLowerCase())
-          );
+      // Registra no histórico de endereços do cliente sem sobrescrever os anteriores
+      let enderecoPedido: string | null = null;
+      if (tipoNorm === 'ENTREGA') {
+        if (temEnderecoValido) {
+          enderecoPedido = await recordClientAddress(clientRecord.id, enderecoLimpo);
+        } else if (isValidDeliveryAddress(clientRecord.endereco)) {
+          enderecoPedido = cleanAddressText(clientRecord.endereco);
         }
-
-        const nomeProduto = matchedProduct ? matchedProduct.nome : (item.nome || item.produtoId || 'Produto Artesanal');
-        const precoUnitario = matchedProduct ? matchedProduct.preco : (Number(item.precoUnitario) || 0);
-        const unidade = matchedProduct ? matchedProduct.unidade : (item.unidade || 'Unidade');
-        const itemSubtotal = precoUnitario * qtd;
-
-        subtotalCalculado += itemSubtotal;
-
-        orderItemsData.push({
-          produtoId: matchedProduct ? matchedProduct.id : null,
-          nomeProduto,
-          unidade,
-          precoUnitario,
-          quantidade: qtd,
-          subtotal: itemSubtotal,
-          observacao: item.observacao || null,
-        });
       }
 
-      const taxa = Number(taxaEntrega) || (tipoEntrega === 'ENTREGA' ? 10.0 : 0);
-      const totalCalculado = subtotalCalculado + taxa;
-      const sinalCalculado = Math.round((totalCalculado * 0.5) * 100) / 100;
+      // Taxa de entrega: calculada no SERVIDOR pela tabela de bairros/padrão (bot não pode zerar frete por prompt injection)
+      const defaultFee = settings?.taxaEntregaPadrao ?? 12.0;
+      let taxa = resolveDeliveryFee(
+        tipoNorm,
+        enderecoPedido || clientRecord.endereco,
+        defaultFee,
+        settings?.taxasPorBairro
+      );
 
-      // 4. Gera número sequencial (#001, #002...)
-      const totalPedidosExistentes = await prisma.order.count();
-      const proximoNumero = `#${String(totalPedidosExistentes + 1).padStart(3, '0')}`;
+      // Apenas o simulador autenticado no painel pode sobrescrever taxa manualmente
+      if (isAdminSimulator && taxaEntrega !== undefined && taxaEntrega !== null && taxaEntrega !== '') {
+        const parsedTaxa = Number(taxaEntrega);
+        if (Number.isFinite(parsedTaxa) && parsedTaxa >= 0) {
+          taxa = tipoNorm === 'RETIRADA' ? 0 : parsedTaxa;
+        }
+      }
 
-      // Data de entrega
+      const totalCalculado = Math.round((subtotalCalculado + taxa) * 100) / 100;
+      const percentualSinal = settings?.percentualSinal ?? 50.0;
+      const sinalCalculado = computeDeposit(totalCalculado, percentualSinal);
+
+      let observacoesFinais = observacoesGerais ? String(observacoesGerais).trim() : '';
       let dataEntrega = new Date();
       if (dataHoraEntrega) {
         const parsed = new Date(dataHoraEntrega);
         if (!isNaN(parsed.getTime())) {
           dataEntrega = parsed;
+        } else {
+          observacoesFinais = observacoesFinais
+            ? `[Horário solicitado: ${dataHoraEntrega}] ${observacoesFinais}`
+            : `[Horário solicitado: ${dataHoraEntrega}]`;
         }
       } else {
-        // Padrão: amanhã no mesmo horário
         dataEntrega.setDate(dataEntrega.getDate() + 1);
       }
 
-      // 5. Cria pedido no banco
-      const novoPedido = await prisma.order.create({
-        data: {
-          numero: proximoNumero,
-          clienteId: clientRecord.id,
-          status: 'NOVO_ORCAMENTO',
-          origem: origem || 'WHATSAPP_BOT',
-          tipoEntrega: tipoEntrega || 'ENTREGA',
-          dataHoraEntrega: dataEntrega,
-          taxaEntrega: taxa,
-          subtotal: subtotalCalculado,
-          total: totalCalculado,
-          formaPagamento: formaPagamento || 'PIX',
-          statusPagamento: 'PENDENTE',
-          valorSinal: sinalCalculado,
-          observacoesGerais: observacoesGerais || null,
-          itens: {
-            create: orderItemsData,
-          },
-        },
-        include: {
-          cliente: true,
-          itens: {
-            include: {
-              produto: true,
+      const formaNorm = ['PIX', 'CARTAO', 'DINHEIRO'].includes(String(formaPagamento).toUpperCase())
+        ? String(formaPagamento).toUpperCase()
+        : 'PIX';
+
+      const novoPedido = await createOrderWithUniqueNumber((numero) =>
+        prisma.order.create({
+          data: {
+            numero,
+            clienteId: clientRecord.id,
+            status: 'NOVO_ORCAMENTO',
+            origem: origem || 'WHATSAPP_BOT',
+            tipoEntrega: tipoNorm,
+            enderecoEntrega: enderecoPedido,
+            dataHoraEntrega: dataEntrega,
+            taxaEntrega: taxa,
+            subtotal: subtotalCalculado,
+            total: totalCalculado,
+            formaPagamento: formaNorm,
+            statusPagamento: 'PENDENTE',
+            valorSinal: sinalCalculado,
+            observacoesGerais: observacoesFinais || null,
+            itens: {
+              create: orderItemsData,
             },
           },
-        },
-      });
+          include: {
+            cliente: {
+              include: {
+                enderecos: {
+                  orderBy: { lastUsedAt: 'desc' },
+                  take: 5,
+                },
+              },
+            },
+            itens: {
+              include: { produto: true },
+            },
+          },
+        })
+      );
 
-      // 6. Dispara evento SSE em tempo real para o Frontend!
       sseService.broadcast('NEW_ORDER', novoPedido);
-
-      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
 
       return res.status(201).json({
         success: true,
@@ -277,17 +549,199 @@ export const botController = {
         pedido: novoPedido,
         resumo: {
           numero: novoPedido.numero,
+          nomeLoja: settings?.nomeLoja || 'Minha Loja Delivery',
           cliente: clientRecord.nome,
+          enderecoEntrega: enderecoPedido,
           subtotal: subtotalCalculado,
           taxaEntrega: taxa,
           total: totalCalculado,
+          percentualSinal,
           valorSinal: sinalCalculado,
-          chavePix: settings?.chavePix || 'contato@saborreal.com.br',
+          chavePix: settings?.chavePix || '',
         },
       });
     } catch (error) {
       console.error('Erro ao criar pedido via bot:', error);
       return res.status(500).json({ error: 'Erro ao processar pedido do bot' });
+    }
+  },
+
+  async cancelarPedido(req: Request, res: Response) {
+    try {
+      const telefoneRaw = req.body?.telefoneCliente || req.body?.telefone || '';
+      const numeroRaw = req.body?.numeroPedido || req.body?.numero || req.body?.pedidoNumero || '';
+      const motivoRaw = req.body?.motivo || '';
+
+      const cleanPhone = normalizePhone(telefoneRaw);
+      if (cleanPhone.length < 10) {
+        return res.status(400).json({
+          success: false,
+          error: 'Telefone do cliente inválido para localizar o pedido.',
+        });
+      }
+
+      const phoneVariants = buildExactPhoneVariants(cleanPhone);
+      const client = await prisma.client.findFirst({
+        where: { telefone: { in: phoneVariants } },
+      });
+
+      if (!client) {
+        return res.status(404).json({
+          success: false,
+          error: 'Não encontramos cadastro nem pedidos vinculados a este número de telefone.',
+        });
+      }
+
+      const clientOrders = await prisma.order.findMany({
+        where: { clienteId: client.id },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+        include: {
+          itens: { select: { nomeProduto: true, quantidade: true } },
+        },
+      });
+
+      const pedidosAtivos = clientOrders.filter(
+        (o) => o.status !== 'CONCLUIDO' && o.status !== 'CANCELADO'
+      );
+
+      let targetOrder = null as (typeof clientOrders)[number] | null;
+      const requestedNumInt = extractOrderNumberInt(numeroRaw);
+      const requestedCleanStr = String(numeroRaw || '').trim().toLowerCase();
+
+      if (requestedCleanStr) {
+        targetOrder =
+          clientOrders.find((o) => {
+            if (o.numero.toLowerCase() === requestedCleanStr || o.id === requestedCleanStr) return true;
+            if (requestedNumInt !== null) {
+              const ordNumInt = extractOrderNumberInt(o.numero);
+              return ordNumInt === requestedNumInt;
+            }
+            return false;
+          }) || null;
+
+        if (!targetOrder) {
+          return res.status(404).json({
+            success: false,
+            error: `Pedido ${numeroRaw} não foi encontrado no histórico deste cliente.`,
+            pedidosAtivos: pedidosAtivos.map((o) => ({
+              numero: o.numero,
+              status: o.status,
+              total: o.total,
+              itens: o.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`),
+            })),
+          });
+        }
+      } else {
+        if (pedidosAtivos.length === 0) {
+          return res.status(404).json({
+            success: false,
+            error: 'Não há nenhum pedido ativo para cancelar neste telefone.',
+          });
+        }
+        if (pedidosAtivos.length > 1) {
+          return res.status(409).json({
+            success: false,
+            precisaConfirmarNumero: true,
+            error: 'Você possui mais de um pedido ativo. Informe o número do pedido que deseja cancelar.',
+            pedidosAtivos: pedidosAtivos.map((o) => ({
+              numero: o.numero,
+              status: o.status,
+              total: o.total,
+              itens: o.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`),
+            })),
+          });
+        }
+        targetOrder = pedidosAtivos[0];
+      }
+
+      if (targetOrder.status === 'CANCELADO') {
+        return res.json({
+          success: true,
+          jaCancelado: true,
+          mensagem: `O pedido ${targetOrder.numero} já estava cancelado no sistema.`,
+          pedido: {
+            id: targetOrder.id,
+            numero: targetOrder.numero,
+            status: targetOrder.status,
+            total: targetOrder.total,
+          },
+        });
+      }
+
+      if (targetOrder.status === 'CONCLUIDO') {
+        return res.status(400).json({
+          success: false,
+          error: `O pedido ${targetOrder.numero} já foi concluído/entregue e não pode ser cancelado.`,
+        });
+      }
+
+      if (targetOrder.status === 'PRONTO_ENTREGA') {
+        return res.status(400).json({
+          success: false,
+          error: `O pedido ${targetOrder.numero} já está pronto ou saiu para entrega e não pode ser cancelado automaticamente. Por favor, fale diretamente com nossa equipe.`,
+        });
+      }
+
+      const motivoLimpo = String(motivoRaw || '').trim();
+      const notaCancelamento = `[Cancelado pelo cliente via WhatsApp Bot em ${formatNowBr()}${
+        motivoLimpo ? ` — Motivo: ${motivoLimpo}` : ''
+      }]`;
+      const obsAtualizadas = targetOrder.observacoesGerais
+        ? `${targetOrder.observacoesGerais}\n${notaCancelamento}`
+        : notaCancelamento;
+
+      const pedidoCancelado = await prisma.order.update({
+        where: { id: targetOrder.id },
+        data: {
+          status: 'CANCELADO',
+          observacoesGerais: obsAtualizadas,
+        },
+        include: {
+          cliente: {
+            include: {
+              enderecos: {
+                orderBy: { lastUsedAt: 'desc' },
+                take: 5,
+              },
+            },
+          },
+          itens: {
+            include: { produto: true },
+          },
+        },
+      });
+
+      sseService.broadcast('ORDER_UPDATED', pedidoCancelado);
+      sseService.broadcast('ORDER_CANCELLED_BOT', {
+        id: pedidoCancelado.id,
+        numero: pedidoCancelado.numero,
+        clienteNome: pedidoCancelado.cliente.nome,
+        telefone: pedidoCancelado.cliente.telefone,
+        motivo: motivoLimpo || null,
+        timestamp: new Date().toISOString(),
+      });
+
+      console.log(
+        `[Bot API] Pedido ${pedidoCancelado.numero} cancelado pelo cliente ${pedidoCancelado.cliente.nome} (${pedidoCancelado.cliente.telefone})`
+      );
+
+      return res.json({
+        success: true,
+        mensagem: `Pedido ${pedidoCancelado.numero} cancelado com sucesso no sistema.`,
+        pedido: {
+          id: pedidoCancelado.id,
+          numero: pedidoCancelado.numero,
+          status: pedidoCancelado.status,
+          total: pedidoCancelado.total,
+        },
+      });
+    } catch (error) {
+      console.error('Erro ao cancelar pedido via bot:', error);
+      return res.status(500).json({
+        success: false,
+        error: 'Erro interno ao tentar cancelar o pedido no sistema.',
+      });
     }
   },
 };

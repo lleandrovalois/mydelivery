@@ -1,22 +1,147 @@
 import { prisma } from '../db.js';
+import { formatBRL } from '../utils/orderHelpers.js';
+
+const recentNotifications = new Map<string, number>();
+const DEDUP_WINDOW_MS = 60 * 1000;
+
+function formatWhatsAppPhone(raw: string): string {
+  let phone = String(raw || '').replace(/\D/g, '');
+  if (!phone.startsWith('55') && phone.length <= 11) {
+    phone = `55${phone}`;
+  }
+  return phone;
+}
+
+function pruneDedupMap(now: number) {
+  if (recentNotifications.size > 500) {
+    for (const [k, ts] of recentNotifications.entries()) {
+      if (now - ts > DEDUP_WINDOW_MS) recentNotifications.delete(k);
+    }
+  }
+}
+
+async function sendTextMessage(
+  evoUrl: string,
+  evoKey: string,
+  instance: string,
+  phone: string,
+  text: string
+): Promise<{ ok: boolean; status?: number; errBody?: string }> {
+  const cleanUrl = evoUrl.replace(/\/$/, '');
+  const url = `${cleanUrl}/message/sendText/${encodeURIComponent(instance)}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: evoKey,
+      },
+      body: JSON.stringify({
+        number: phone,
+        options: {
+          delay: 1200,
+          presence: 'composing',
+          linkPreview: false,
+        },
+        text,
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!response.ok) {
+      const errBody = await response.text().catch(() => '');
+      return { ok: false, status: response.status, errBody };
+    }
+    return { ok: true };
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
 
 export const evolutionService = {
-  /**
-   * Dispara notificação de mudança de status para a Evolution API se configurada
-   */
-  async notifyOrderStatus(orderId: string, novoStatus: string) {
+  async getConnectionStatus(): Promise<{
+    connected: boolean;
+    state: string;
+    instance: string;
+    configured: boolean;
+    error?: string;
+  }> {
+    const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+    const evoUrl = (process.env.EVOLUTION_API_URL || settings?.evolutionApiUrl || 'http://delivery-evolution-api:8080').trim();
+    const evoKey = (process.env.EVOLUTION_API_KEY || settings?.evolutionApiKey || '').trim();
+    const instance = (settings?.evolutionInstance || 'doceria-bot').trim();
+
+    if (!evoUrl || !evoKey || !instance) {
+      return { connected: false, state: 'unconfigured', instance, configured: false };
+    }
+
     try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4000);
+      const res = await fetch(`${evoUrl.replace(/\/$/, '')}/instance/connectionState/${encodeURIComponent(instance)}`, {
+        headers: { apikey: evoKey },
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        return {
+          connected: false,
+          state: 'error',
+          instance,
+          configured: true,
+          error: `Evolution API respondeu HTTP ${res.status}`,
+        };
+      }
+
+      const data: any = await res.json();
+      const state = String(data?.instance?.state || data?.state || 'close').toLowerCase();
+      return {
+        connected: state === 'open',
+        state,
+        instance,
+        configured: true,
+      };
+    } catch (err: any) {
+      return {
+        connected: false,
+        state: 'unreachable',
+        instance,
+        configured: true,
+        error: err?.message || 'Falha ao consultar Evolution API',
+      };
+    }
+  },
+
+  async notifyOrderStatus(orderId: string, novoStatus: string): Promise<{ sent: boolean; reason?: string }> {
+    try {
+      const dedupKey = `status:${orderId}:${novoStatus}`;
+      const now = Date.now();
+      const lastSentAt = recentNotifications.get(dedupKey);
+      if (lastSentAt && now - lastSentAt < DEDUP_WINDOW_MS) {
+        console.log(`[Evolution API] Notificação duplicada ignorada (${dedupKey}).`);
+        return { sent: false, reason: 'duplicate_suppressed' };
+      }
+
       const settings = await prisma.storeSettings.findUnique({
         where: { id: 'default' },
       });
 
       if (!settings || !settings.notificarWhatsAppStatus) {
-        return;
+        return { sent: false, reason: 'notifications_disabled' };
       }
 
-      if (!settings.evolutionApiUrl || !settings.evolutionApiKey || !settings.evolutionInstance) {
-        // Evolution API não configurada totalmente, ignorar envio automático
-        return;
+      const evoUrl = (process.env.EVOLUTION_API_URL || settings.evolutionApiUrl || '').trim();
+      const evoKey = (process.env.EVOLUTION_API_KEY || settings.evolutionApiKey || '').trim();
+      const instance = (settings.evolutionInstance || '').trim();
+
+      if (!evoUrl || !evoKey || !instance) {
+        return { sent: false, reason: 'evolution_not_configured' };
       }
 
       const order = await prisma.order.findUnique({
@@ -24,54 +149,137 @@ export const evolutionService = {
         include: { cliente: true, itens: true },
       });
 
-      if (!order || !order.cliente.telefone) return;
+      if (!order || !order.cliente.telefone) {
+        return { sent: false, reason: 'missing_phone' };
+      }
 
+      const nomeLoja = settings.nomeLoja || 'nossa loja';
       const statusMap: Record<string, string> = {
-        CONFIRMADO: '🎉 *Pedido Confirmado!* Seu pedido já foi agendado com sucesso e o sinal foi registrado.',
-        EM_PRODUCAO: '👩‍🍳 *Na Cozinha!* Nossos confeiteiros e salgadeiros já começaram a preparar suas delícias.',
-        PRONTO_ENTREGA: order.tipoEntrega === 'ENTREGA'
-          ? '🛵 *Saiu para Entrega!* Suas delícias estão a caminho do seu endereço!'
-          : '🎁 *Pronto para Retirada!* Suas delícias já estão embaladas e prontas te esperando aqui no balcão!',
-        CONCLUIDO: '✨ *Pedido Concluído!* Muito obrigado por escolher a nossa doceria e salgaderia. Bom apetite!',
+        CONFIRMADO: '🎉 *Pedido Confirmado!* Seu pedido já foi agendado com sucesso na nossa fila de produção.',
+        EM_PRODUCAO: '👩‍🍳 *Em Produção!* Nossa equipe já começou a preparar o seu pedido com todo carinho.',
+        PRONTO_ENTREGA:
+          order.tipoEntrega === 'ENTREGA'
+            ? '🛵 *Saiu para Entrega!* Seu pedido está a caminho do endereço informado!'
+            : '🎁 *Pronto para Retirada!* Seu pedido já está embalado e pronto te esperando no balcão!',
+        CONCLUIDO: `✨ *Pedido Concluído!* Muito obrigado por escolher a *${nomeLoja}*. Bom apetite!`,
+        CANCELADO: '❌ *Pedido Cancelado.* Seu pedido foi cancelado no nosso sistema. Se precisar refazer ou tirar alguma dúvida, estamos por aqui!',
       };
 
       const mensagemStatus = statusMap[novoStatus];
-      if (!mensagemStatus) return;
+      if (!mensagemStatus) return { sent: false, reason: 'status_not_notifiable' };
 
-      const mensagem = `Olá, *${order.cliente.nome}*!\n\n` +
-        `Atualização sobre o seu pedido *${order.numero}*:\n` +
+      const mensagem =
+        `Olá, *${order.cliente.nome}*!\n\n` +
+        `Atualização sobre o seu pedido *${order.numero}* (*${nomeLoja}*):\n` +
         `${mensagemStatus}\n\n` +
-        `Qualquer dúvida estamos à disposição! 🧁`;
+        `Qualquer dúvida estamos à disposição!`;
 
-      // Limpar número (deixar apenas dígitos)
-      let phone = order.cliente.telefone.replace(/\D/g, '');
-      if (!phone.startsWith('55') && phone.length <= 11) {
-        phone = `55${phone}`;
+      const phone = formatWhatsAppPhone(order.cliente.telefone);
+      recentNotifications.set(dedupKey, now);
+      pruneDedupMap(now);
+
+      const result = await sendTextMessage(evoUrl, evoKey, instance, phone, mensagem);
+      if (!result.ok) {
+        recentNotifications.delete(dedupKey);
+        console.error(
+          `[Evolution API] Falha HTTP ${result.status} ao enviar para ${phone} (pedido ${order.numero}): ${(result.errBody || '').slice(0, 200)}`
+        );
+        return { sent: false, reason: `http_${result.status}` };
       }
 
-      const cleanUrl = settings.evolutionApiUrl.replace(/\/$/, '');
-      const url = `${cleanUrl}/message/sendText/${settings.evolutionInstance}`;
+      console.log(`[Evolution API] Mensagem enviada para ${phone} sobre pedido ${order.numero} (${novoStatus})`);
+      return { sent: true };
+    } catch (error: any) {
+      console.error('[Evolution API] Falha ao enviar notificação de status:', error?.message || error);
+      return { sent: false, reason: 'network_error' };
+    }
+  },
 
-      await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: settings.evolutionApiKey,
-        },
-        body: JSON.stringify({
-          number: phone,
-          options: {
-            delay: 1200,
-            presence: 'composing',
-            linkPreview: false,
-          },
-          text: mensagem,
-        }),
+  async notifyPaymentStatus(orderId: string, novoStatusPagamento: string): Promise<{ sent: boolean; reason?: string }> {
+    try {
+      if (novoStatusPagamento !== 'SINAL_PAGO' && novoStatusPagamento !== 'PAGO_INTEGRAL') {
+        return { sent: false, reason: 'payment_status_not_notifiable' };
+      }
+
+      const dedupKey = `payment:${orderId}:${novoStatusPagamento}`;
+      const now = Date.now();
+      const lastSentAt = recentNotifications.get(dedupKey);
+      if (lastSentAt && now - lastSentAt < DEDUP_WINDOW_MS) {
+        console.log(`[Evolution API] Notificação de pagamento duplicada ignorada (${dedupKey}).`);
+        return { sent: false, reason: 'duplicate_suppressed' };
+      }
+
+      const settings = await prisma.storeSettings.findUnique({
+        where: { id: 'default' },
       });
 
-      console.log(`[Evolution API] Mensagem enviada para ${phone} sobre pedido ${order.numero}`);
-    } catch (error) {
-      console.error('[Evolution API] Falha ao enviar notificação de status:', error);
+      if (!settings || !settings.notificarWhatsAppStatus) {
+        return { sent: false, reason: 'notifications_disabled' };
+      }
+
+      const evoUrl = (process.env.EVOLUTION_API_URL || settings.evolutionApiUrl || '').trim();
+      const evoKey = (process.env.EVOLUTION_API_KEY || settings.evolutionApiKey || '').trim();
+      const instance = (settings.evolutionInstance || '').trim();
+
+      if (!evoUrl || !evoKey || !instance) {
+        return { sent: false, reason: 'evolution_not_configured' };
+      }
+
+      const order = await prisma.order.findUnique({
+        where: { id: orderId },
+        include: { cliente: true, itens: true },
+      });
+
+      if (!order || !order.cliente.telefone) {
+        return { sent: false, reason: 'missing_phone' };
+      }
+
+      const nomeLoja = settings.nomeLoja || 'nossa loja';
+      const percentualSinal = settings.percentualSinal ?? 50;
+      const totalFmt = formatBRL(order.total);
+      const sinalFmt = formatBRL(order.valorSinal);
+      const restante = Math.max(0, Math.round((order.total - order.valorSinal) * 100) / 100);
+      const restanteFmt = formatBRL(restante);
+
+      let mensagem = '';
+      if (novoStatusPagamento === 'SINAL_PAGO') {
+        mensagem =
+          `Olá, *${order.cliente.nome}*!\n\n` +
+          `✅ *Pagamento do Sinal Confirmado!*\n` +
+          `Recebemos o sinal de *${percentualSinal}%* referente ao seu pedido *${order.numero}* (*${nomeLoja}*).\n\n` +
+          `💰 *Resumo do Pagamento:*\n` +
+          `• Total do pedido: ${totalFmt}\n` +
+          `• Sinal recebido (${percentualSinal}%): ${sinalFmt}\n` +
+          `• Saldo restante: ${restanteFmt}\n\n` +
+          `Muito obrigado! Qualquer dúvida estamos à disposição!`;
+      } else {
+        mensagem =
+          `Olá, *${order.cliente.nome}*!\n\n` +
+          `🎉✅ *Pagamento Integral (100%) Confirmado!*\n` +
+          `Recebemos o pagamento total de *${totalFmt}* referente ao seu pedido *${order.numero}* (*${nomeLoja}*).\n\n` +
+          `Seu pedido está *100% quitado*! Muito obrigado pela preferência! Qualquer dúvida estamos à disposição!`;
+      }
+
+      const phone = formatWhatsAppPhone(order.cliente.telefone);
+      recentNotifications.set(dedupKey, now);
+      pruneDedupMap(now);
+
+      const result = await sendTextMessage(evoUrl, evoKey, instance, phone, mensagem);
+      if (!result.ok) {
+        recentNotifications.delete(dedupKey);
+        console.error(
+          `[Evolution API] Falha HTTP ${result.status} ao enviar confirmação de pagamento para ${phone} (pedido ${order.numero}): ${(result.errBody || '').slice(0, 200)}`
+        );
+        return { sent: false, reason: `http_${result.status}` };
+      }
+
+      console.log(
+        `[Evolution API] Confirmação de pagamento enviada para ${phone} sobre pedido ${order.numero} (${novoStatusPagamento})`
+      );
+      return { sent: true };
+    } catch (error: any) {
+      console.error('[Evolution API] Falha ao enviar notificação de pagamento:', error?.message || error);
+      return { sent: false, reason: 'network_error' };
     }
   },
 };

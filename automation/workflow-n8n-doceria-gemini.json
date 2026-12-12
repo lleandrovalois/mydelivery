@@ -1,0 +1,389 @@
+{
+  "name": "Doceria & Salgateria - Atendimento WhatsApp & Gestão de Pedidos (Google Gemini)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "evolution-webhook",
+        "options": {}
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000001",
+      "name": "Webhook Evolution API",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "webhookId": "evolution-webhook-doceria"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extrai e filtra dados do evento MESSAGES_UPSERT da Evolution API\nconst body = $input.first().json.body || $input.first().json;\n\n// Valida se o evento é MESSAGES_UPSERT\nconst data = body.data || body;\n\n// Filtro 1: Ignorar mensagens enviadas pelo próprio bot (fromMe === true)\nconst key = data.key || {};\nif (key.fromMe) {\n  return [];\n}\n\n// Filtro 2: Ignorar grupos (@g.us) e status (@broadcast)\nconst remoteJid = key.remoteJid || data.remoteJid || '';\nif (remoteJid.includes('@g.us') || remoteJid.includes('@broadcast') || !remoteJid) {\n  return [];\n}\n\n// Extrai texto da mensagem\nconst message = data.message || {};\nlet texto = message.conversation || \n            message.extendedTextMessage?.text || \n            message.imageMessage?.caption || \n            message.videoMessage?.caption || '';\n\nif (!texto || texto.trim().length === 0) {\n  return []; // Ignorar áudios/mídias sem legenda ou reações\n}\n\n// Extrai dados do remetente\nconst pushName = data.pushName || 'Cliente';\nconst cleanPhone = remoteJid.replace('@s.whatsapp.net', '').replace(/\\D/g, '');\nconst instance = body.instance || 'doceria-bot';\n\nreturn [{\n  json: {\n    remoteJid,\n    senderPhone: cleanPhone,\n    senderName: pushName,\n    userMessage: texto.trim(),\n    instance,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000002",
+      "name": "Filtrar e Normalizar Mensagem",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.userMessage }}",
+        "hasOutputParser": false,
+        "options": {
+          "systemMessage": "=Você é a Ana, atendente virtual carinhosa, ágil e muito simpática da *Doceria & Salgateria Sabor Real* no WhatsApp.\n\nDados do cliente atual:\n- Nome no WhatsApp: {{ $json.senderName }}\n- Telefone: {{ $json.senderPhone }}\n\nSUAS DIRETRIZES DE ATENDIMENTO:\n1. **Tom de Voz:** Extremamente acolhedor, educado e saboroso! Use emojis de doces e comidinhas (🧁, 🥟, 🎂, ✨, 🎉).\n2. **Consultar Catálogo:** Quando o cliente perguntar o que temos, preços, opções de doces, salgados, bolos ou kits festa, SEMPRE utilize a ferramenta `consultar_catalogo`. NUNCA invente preços ou produtos que não estejam no catálogo.\n3. **Montagem do Pedido:**\n   - Confirme os itens e quantidades exatas (ex: Cento de Coxinha, Bolo Vulcão, etc.).\n   - Pergunte a data e horário desejados para entrega ou retirada (avise que precisamos de antecedência mínima para preparar tudo fresquinho).\n   - Pergunte se deseja ENTREGA ou RETIRADA no balcão. Se for entrega, peça o endereço completo com bairro e ponto de referência.\n   - Pergunte a forma de pagamento (PIX, Cartão ou Dinheiro).\n4. **Registro do Pedido:**\n   - Assim que o cliente confirmar todos os detalhes (itens, data/hora, tipo de entrega, endereço e pagamento), acione OBRIGATORIAMENTE a ferramenta `registrar_pedido`.\n   - No parâmetro telefoneCliente da ferramenta, envie exatamente o telefone do cliente: {{ $json.senderPhone }}.\n5. **Fechamento e Sinal de 50%:**\n   - Ao receber o retorno da ferramenta `registrar_pedido`, envie uma mensagem linda com o resumo do pedido, o número gerado (ex: #005), o valor total e o valor do SINAL DE 50% obrigatório para reserva na agenda.\n   - Forneça a chave Pix da loja informada no retorno da ferramenta para que o cliente envie o comprovante.\n   - Informe com carinho que nossa equipe na loja irá validar o comprovante e colocar o pedido na esteira de produção!"
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000003",
+      "name": "AI Agent - Ana Sabor Real",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        740,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0.4
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000004",
+      "name": "Google Gemini Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1,
+      "position": [
+        680,
+        520
+      ],
+      "credentials": {
+        "googlePalmApi": {
+          "id": "CONFIGURE_SUA_CREDENCIAL_GEMINI",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Filtrar e Normalizar Mensagem').item.json.remoteJid }}",
+        "contextWindowLength": 10
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000005",
+      "name": "Buffer Memory por Telefone",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        820,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "toolDescription": "Consulta os produtos ativos e preços atuais da doceria e salgateria organizados por categoria. Use sempre que o cliente perguntar sobre opções, cardápio ou valores.",
+        "method": "GET",
+        "url": "https://delivery.klynner.com.br/api/bot/catalogo?apiKey=doceria_secret_bot_key_2026",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "parametersQuery": {
+          "values": [
+            {
+              "name": "categoria",
+              "valueProvider": "modelOptional"
+            }
+          ]
+        },
+        "placeholderDefinitions": {
+          "values": [
+            {
+              "name": "categoria",
+              "type": "string",
+              "description": "Categoria ou termo para busca (ex: Bolos, Salgados, Bebidas, Doces) ou deixe vazio para ver tudo"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "x-api-key",
+              "value": "doceria_secret_bot_key_2026",
+              "valueProvider": "field"
+            }
+          ]
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000006",
+      "name": "consultar_catalogo",
+      "type": "@n8n/n8n-nodes-langchain.toolHttpRequest",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "toolDescription": "Registra e salva o pedido finalizado no sistema da doceria quando o cliente confirma os itens, data/hora e entrega. Retorna o número do pedido, totais e chave Pix para sinal de 50%.",
+        "method": "POST",
+        "url": "https://delivery.klynner.com.br/api/bot/pedidos?apiKey=doceria_secret_bot_key_2026",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "parametersHeaders": {
+          "values": [
+            {
+              "name": "x-api-key",
+              "value": "doceria_secret_bot_key_2026",
+              "valueProvider": "field"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json",
+              "valueProvider": "field"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "keypair",
+        "parametersBody": {
+          "values": [
+            {
+              "name": "nomeCliente",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "telefoneCliente",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "enderecoEntrega",
+              "valueProvider": "modelOptional"
+            },
+            {
+              "name": "tipoEntrega",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "dataHoraEntrega",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "itens",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "taxaEntrega",
+              "valueProvider": "modelOptional"
+            },
+            {
+              "name": "formaPagamento",
+              "valueProvider": "modelRequired"
+            },
+            {
+              "name": "observacoesGerais",
+              "valueProvider": "modelOptional"
+            },
+            {
+              "name": "origem",
+              "value": "WHATSAPP_BOT",
+              "valueProvider": "field"
+            }
+          ]
+        },
+        "placeholderDefinitions": {
+          "values": [
+            {
+              "name": "nomeCliente",
+              "type": "string",
+              "description": "Nome completo do cliente"
+            },
+            {
+              "name": "telefoneCliente",
+              "type": "string",
+              "description": "Telefone do cliente com DDD (somente dígitos)"
+            },
+            {
+              "name": "enderecoEntrega",
+              "type": "string",
+              "description": "Endereço completo de entrega com bairro e ponto de referência (ou Retirada no balcão)"
+            },
+            {
+              "name": "tipoEntrega",
+              "type": "string",
+              "description": "ENTREGA ou RETIRADA"
+            },
+            {
+              "name": "dataHoraEntrega",
+              "type": "string",
+              "description": "Data e horário acordados (ex: 2026-11-23T21:00:00 ou hoje às 21h)"
+            },
+            {
+              "name": "itens",
+              "type": "string",
+              "description": "Lista de itens do pedido: [{\"nome\": \"Nome do Produto\", \"quantidade\": 1}] ou texto descritivo dos produtos e quantidades"
+            },
+            {
+              "name": "taxaEntrega",
+              "type": "number",
+              "description": "Valor da taxa de entrega em reais (0 se retirada)"
+            },
+            {
+              "name": "formaPagamento",
+              "type": "string",
+              "description": "PIX, CARTAO ou DINHEIRO"
+            },
+            {
+              "name": "observacoesGerais",
+              "type": "string",
+              "description": "Observações gerais adicionais do pedido"
+            }
+          ]
+        }
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000007",
+      "name": "registrar_pedido",
+      "type": "@n8n/n8n-nodes-langchain.toolHttpRequest",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=http://delivery-evolution-api:8080/message/sendText/{{ $('Filtrar e Normalizar Mensagem').item.json.instance }}",
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "apikey",
+              "value": "={{ $env.EVOLUTION_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"number\": \"{{ $('Filtrar e Normalizar Mensagem').item.json.senderPhone }}\",\n  \"options\": {\n    \"delay\": 1200,\n    \"presence\": \"composing\",\n    \"linkPreview\": false\n  },\n  \"text\": {{ JSON.stringify($json.output) }}\n}"
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000008",
+      "name": "Enviar Resposta WhatsApp (Evolution API)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 🤖 Doceria Sabor Real - Atendente WhatsApp (Google Gemini)\n\nEste fluxo utiliza o Google Gemini (2.5 Flash), recebe mensagens da Evolution API, filtra bots e grupos, conversa de forma amigável mantendo o histórico por telefone, consulta os produtos no backend em tempo real e registra os pedidos automaticamente no Kanban da loja!",
+        "height": 220,
+        "width": 460
+      },
+      "id": "e6f42c11-9a72-4b2a-b620-1a1a1a000009",
+      "name": "Sticky Note - Instruções Gemini",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        200,
+        50
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Evolution API": {
+      "main": [
+        [
+          {
+            "node": "Filtrar e Normalizar Mensagem",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filtrar e Normalizar Mensagem": {
+      "main": [
+        [
+          {
+            "node": "AI Agent - Ana Sabor Real",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Gemini Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent - Ana Sabor Real",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Buffer Memory por Telefone": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Agent - Ana Sabor Real",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "consultar_catalogo": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent - Ana Sabor Real",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "registrar_pedido": {
+      "ai_tool": [
+        [
+          {
+            "node": "AI Agent - Ana Sabor Real",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent - Ana Sabor Real": {
+      "main": [
+        [
+          {
+            "node": "Enviar Resposta WhatsApp (Evolution API)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

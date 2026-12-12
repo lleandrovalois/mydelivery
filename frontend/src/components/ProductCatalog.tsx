@@ -10,10 +10,18 @@ import {
   MessageCircle,
   MapPin,
   X,
-  Check,
+  PauseCircle,
+  PlayCircle,
 } from 'lucide-react';
 import { Product, Client } from '../types/index.ts';
-import { api, formatCurrency, formatPhone } from '../services/api.ts';
+import { api, buildWhatsAppUrl, formatCurrency, formatDateTime, formatPhone } from '../services/api.ts';
+
+interface ProductCatalogProps {
+  botGloballyPaused?: boolean;
+  botPauseBusy?: boolean;
+  botPausedUntil?: string | null;
+  onToggleGlobalBotPause?: (pausado: boolean, minutos?: number) => void;
+}
 
 const CATEGORIAS = [
   'Todas',
@@ -23,37 +31,39 @@ const CATEGORIAS = [
   'Bolos/Tortas',
   'Kits Festa',
   'Bebidas',
+  'Outros',
 ];
 
-const UNIDADES = ['Unidade', 'Cento', 'Meio Cento', 'Kg'];
+const UNIDADES = ['Unidade', 'Cento', 'Meio Cento', 'Kg', 'Combo', 'Porção'];
 
-export const ProductCatalog: React.FC = () => {
+export const ProductCatalog: React.FC<ProductCatalogProps> = ({
+  botGloballyPaused = false,
+  botPauseBusy = false,
+  botPausedUntil = null,
+  onToggleGlobalBotPause,
+}) => {
   const [subTab, setSubTab] = useState<'produtos' | 'clientes'>('produtos');
 
-  // Estados de Produtos
   const [produtos, setProdutos] = useState<Product[]>([]);
   const [categoriaAtiva, setCategoriaAtiva] = useState<string>('Todas');
   const [searchProduto, setSearchProduto] = useState('');
   const [loadingProdutos, setLoadingProdutos] = useState(true);
 
-  // Modal Produto
   const [modalProdutoAberto, setModalProdutoAberto] = useState(false);
   const [produtoEditando, setProdutoEditando] = useState<Product | null>(null);
   const [formProduto, setFormProduto] = useState({
     nome: '',
     categoria: 'Salgados Fritos',
-    unidade: 'Cento',
+    unidade: 'Unidade',
     preco: '',
     descricao: '',
     ativo: true,
   });
 
-  // Estados de Clientes
   const [clientes, setClientes] = useState<Client[]>([]);
   const [searchCliente, setSearchCliente] = useState('');
   const [loadingClientes, setLoadingClientes] = useState(false);
 
-  // Carregar produtos
   const fetchProdutos = async () => {
     try {
       setLoadingProdutos(true);
@@ -67,7 +77,6 @@ export const ProductCatalog: React.FC = () => {
     }
   };
 
-  // Carregar clientes
   const fetchClientes = async () => {
     try {
       setLoadingClientes(true);
@@ -107,6 +116,17 @@ export const ProductCatalog: React.FC = () => {
     }
   };
 
+  const handleToggleBotPause = async (client: Client) => {
+    const isPaused = Boolean(client.botPausedUntil && new Date(client.botPausedUntil) > new Date());
+    try {
+      const updated = await api.toggleClientBotPause(client.id, isPaused ? 0 : 45);
+      setClientes((prev) => prev.map((c) => (c.id === client.id ? { ...c, botPausedUntil: updated.botPausedUntil } : c)));
+    } catch (err) {
+      console.error(err);
+      alert('Erro ao alterar status do bot para este cliente.');
+    }
+  };
+
   const handleOpenModalProduto = (prod?: Product) => {
     if (prod) {
       setProdutoEditando(prod);
@@ -123,7 +143,7 @@ export const ProductCatalog: React.FC = () => {
       setFormProduto({
         nome: '',
         categoria: categoriaAtiva === 'Todas' ? 'Salgados Fritos' : categoriaAtiva,
-        unidade: 'Cento',
+        unidade: 'Unidade',
         preco: '',
         descricao: '',
         ativo: true,
@@ -140,24 +160,18 @@ export const ProductCatalog: React.FC = () => {
     }
 
     try {
+      const payload = {
+        nome: formProduto.nome,
+        categoria: formProduto.categoria,
+        unidade: formProduto.unidade,
+        preco: parseFloat(formProduto.preco),
+        descricao: formProduto.descricao,
+        ativo: formProduto.ativo,
+      };
       if (produtoEditando) {
-        await api.updateProduct(produtoEditando.id, {
-          nome: formProduto.nome,
-          categoria: formProduto.categoria,
-          unidade: formProduto.unidade,
-          preco: parseFloat(formProduto.preco),
-          descricao: formProduto.descricao,
-          ativo: formProduto.ativo,
-        });
+        await api.updateProduct(produtoEditando.id, payload);
       } else {
-        await api.createProduct({
-          nome: formProduto.nome,
-          categoria: formProduto.categoria,
-          unidade: formProduto.unidade,
-          preco: parseFloat(formProduto.preco),
-          descricao: formProduto.descricao,
-          ativo: formProduto.ativo,
-        });
+        await api.createProduct(payload);
       }
       setModalProdutoAberto(false);
       fetchProdutos();
@@ -169,7 +183,6 @@ export const ProductCatalog: React.FC = () => {
 
   return (
     <div className="space-y-6 animate-fadeIn">
-      {/* Abas Superiores: Produtos vs Clientes */}
       <div className="flex items-center justify-between border-b border-warmborder pb-4">
         <div className="flex items-center space-x-2">
           <button
@@ -208,10 +221,8 @@ export const ProductCatalog: React.FC = () => {
         )}
       </div>
 
-      {/* ABA PRODUTOS */}
       {subTab === 'produtos' && (
         <div className="space-y-6">
-          {/* Categorias & Busca */}
           <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4">
             <div className="flex items-center space-x-1.5 overflow-x-auto pb-1">
               {CATEGORIAS.map((cat) => (
@@ -241,7 +252,6 @@ export const ProductCatalog: React.FC = () => {
             </div>
           </div>
 
-          {/* Grid de Produtos */}
           {loadingProdutos ? (
             <div className="flex justify-center p-12">
               <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-caramel-600"></div>
@@ -263,11 +273,8 @@ export const ProductCatalog: React.FC = () => {
                         <span className="text-[10px] font-bold uppercase tracking-wider text-caramel-700 block">
                           {prod.categoria}
                         </span>
-                        <h3 className="font-extrabold text-base text-chocolate-900 mt-0.5">
-                          {prod.nome}
-                        </h3>
+                        <h3 className="font-extrabold text-base text-chocolate-900 mt-0.5">{prod.nome}</h3>
                       </div>
-
                       <button
                         onClick={() => handleToggleAtivo(prod.id)}
                         className={`p-1.5 rounded-lg text-xs font-bold transition-colors ${
@@ -280,7 +287,6 @@ export const ProductCatalog: React.FC = () => {
                         <Power className="w-3.5 h-3.5" />
                       </button>
                     </div>
-
                     <p className="text-xs text-stone-500 mt-2 line-clamp-2">
                       {prod.descricao || 'Sem descrição cadastrada.'}
                     </p>
@@ -288,14 +294,9 @@ export const ProductCatalog: React.FC = () => {
 
                   <div className="mt-4 pt-3 border-t border-stone-100 flex items-center justify-between">
                     <div>
-                      <span className="text-[10px] text-stone-400 block font-semibold">
-                        Por {prod.unidade}
-                      </span>
-                      <span className="font-extrabold text-base text-chocolate-900">
-                        {formatCurrency(prod.preco)}
-                      </span>
+                      <span className="text-[10px] text-stone-400 block font-semibold">Por {prod.unidade}</span>
+                      <span className="font-extrabold text-base text-chocolate-900">{formatCurrency(prod.preco)}</span>
                     </div>
-
                     <div className="flex items-center space-x-1">
                       <button
                         onClick={() => handleOpenModalProduto(prod)}
@@ -325,10 +326,9 @@ export const ProductCatalog: React.FC = () => {
         </div>
       )}
 
-      {/* ABA CLIENTES */}
       {subTab === 'clientes' && (
         <div className="space-y-6">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="relative w-full sm:w-80">
               <Search className="w-4 h-4 absolute left-3.5 top-3 text-stone-400" />
               <input
@@ -339,6 +339,46 @@ export const ProductCatalog: React.FC = () => {
                 className="w-full pl-9 pr-4 py-2 rounded-xl text-xs border border-stone-200 bg-white focus:outline-none focus:ring-2 focus:ring-caramel-500"
               />
             </div>
+
+            {onToggleGlobalBotPause && (
+              <div className="flex flex-wrap items-center gap-2">
+                {botGloballyPaused ? (
+                  <button
+                    type="button"
+                    disabled={botPauseBusy}
+                    onClick={() => onToggleGlobalBotPause(false)}
+                    className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition-colors"
+                  >
+                    <PlayCircle className="w-4 h-4" />
+                    <span>
+                      Retomar Bot para Todos
+                      {botPausedUntil ? ` (pausado até ${formatDateTime(botPausedUntil)})` : ''}
+                    </span>
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={botPauseBusy}
+                      onClick={() => onToggleGlobalBotPause(true)}
+                      className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-600 text-amber-950 shadow-sm transition-colors"
+                    >
+                      <PauseCircle className="w-4 h-4" />
+                      <span>Pausar Bot para Todos</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={botPauseBusy}
+                      onClick={() => onToggleGlobalBotPause(true, 60)}
+                      className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl text-xs font-semibold bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 transition-colors"
+                      title="Pausar o bot para todos os clientes por 1 hora"
+                    >
+                      <span>1h</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           {loadingClientes ? (
@@ -347,45 +387,59 @@ export const ProductCatalog: React.FC = () => {
             </div>
           ) : clientes.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {clientes.map((c) => (
-                <div
-                  key={c.id}
-                  className="bg-white rounded-2xl p-5 border border-warmborder shadow-sm flex flex-col justify-between space-y-3"
-                >
-                  <div>
-                    <div className="flex justify-between items-start">
-                      <h4 className="font-bold text-sm text-chocolate-900">{c.nome}</h4>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-caramel-100 text-caramel-800">
-                        {c._count?.orders || 0} pedido(s)
-                      </span>
+              {clientes.map((c) => {
+                const isPaused = Boolean(c.botPausedUntil && new Date(c.botPausedUntil) > new Date());
+                return (
+                  <div
+                    key={c.id}
+                    className="bg-white rounded-2xl p-5 border border-warmborder shadow-sm flex flex-col justify-between space-y-3"
+                  >
+                    <div>
+                      <div className="flex justify-between items-start gap-2">
+                        <h4 className="font-bold text-sm text-chocolate-900">{c.nome}</h4>
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-caramel-100 text-caramel-800 shrink-0">
+                          {c._count?.orders || 0} pedido(s)
+                        </span>
+                      </div>
+                      <p className="text-xs text-stone-600 mt-1 font-mono">{formatPhone(c.telefone)}</p>
+                      {c.endereco && (
+                        <p className="text-xs text-stone-500 mt-2 flex items-start">
+                          <MapPin className="w-3.5 h-3.5 mr-1 shrink-0 mt-0.5 text-stone-400" />
+                          <span>{c.endereco}</span>
+                        </p>
+                      )}
+                      {isPaused && (
+                        <span className="inline-block mt-2 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                          Bot pausado (atendimento humano)
+                        </span>
+                      )}
                     </div>
 
-                    <p className="text-xs text-stone-600 mt-1 font-mono">
-                      {formatPhone(c.telefone)}
-                    </p>
+                    <div className="pt-2 border-t border-stone-100 flex items-center justify-between gap-2">
+                      <button
+                        onClick={() => handleToggleBotPause(c)}
+                        className={`inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                          isPaused
+                            ? 'bg-amber-100 hover:bg-amber-200 text-amber-900'
+                            : 'bg-stone-100 hover:bg-stone-200 text-stone-700'
+                        }`}
+                        title={isPaused ? 'Retomar atendimento automático do bot' : 'Pausar bot por 45 min para falar manualmente'}
+                      >
+                        {isPaused ? <PlayCircle className="w-3.5 h-3.5" /> : <PauseCircle className="w-3.5 h-3.5" />}
+                        <span>{isPaused ? 'Retomar Bot' : 'Pausar Bot'}</span>
+                      </button>
 
-                    {c.endereco && (
-                      <p className="text-xs text-stone-500 mt-2 flex items-start">
-                        <MapPin className="w-3.5 h-3.5 mr-1 shrink-0 mt-0.5 text-stone-400" />
-                        <span>{c.endereco}</span>
-                      </p>
-                    )}
+                      <button
+                        onClick={() => window.open(buildWhatsAppUrl(c.telefone), '_blank')}
+                        className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold transition-colors"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5" />
+                        <span>WhatsApp</span>
+                      </button>
+                    </div>
                   </div>
-
-                  <div className="pt-2 border-t border-stone-100 flex justify-end">
-                    <button
-                      onClick={() => {
-                        const clean = c.telefone.replace(/\D/g, '');
-                        window.open(`https://wa.me/55${clean}`, '_blank');
-                      }}
-                      className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold transition-colors"
-                    >
-                      <MessageCircle className="w-3.5 h-3.5" />
-                      <span>Chamar no WhatsApp</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <div className="bg-white rounded-3xl p-12 text-center border border-warmborder">
@@ -396,7 +450,6 @@ export const ProductCatalog: React.FC = () => {
         </div>
       )}
 
-      {/* Modal Criar/Editar Produto */}
       {modalProdutoAberto && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-fadeIn">
           <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl overflow-hidden border border-warmborder">
@@ -404,23 +457,17 @@ export const ProductCatalog: React.FC = () => {
               <h3 className="font-bold text-base">
                 {produtoEditando ? 'Editar Produto' : 'Novo Produto do Cardápio'}
               </h3>
-              <button
-                onClick={() => setModalProdutoAberto(false)}
-                className="p-1 rounded-full hover:bg-white/10"
-              >
+              <button onClick={() => setModalProdutoAberto(false)} className="p-1 rounded-full hover:bg-white/10">
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <form onSubmit={handleSalvarProduto} className="p-6 space-y-4">
               <div>
-                <label className="text-xs font-bold text-stone-600 block mb-1">
-                  Nome do Produto *
-                </label>
+                <label className="text-xs font-bold text-stone-600 block mb-1">Nome do Produto *</label>
                 <input
                   type="text"
                   required
-                  placeholder="Ex: Coxinha Cremosa de Frango com Catupiry"
                   value={formProduto.nome}
                   onChange={(e) => setFormProduto({ ...formProduto, nome: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl text-xs border border-stone-200 focus:outline-none focus:ring-2 focus:ring-caramel-500"
@@ -429,49 +476,37 @@ export const ProductCatalog: React.FC = () => {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="text-xs font-bold text-stone-600 block mb-1">
-                    Categoria *
-                  </label>
+                  <label className="text-xs font-bold text-stone-600 block mb-1">Categoria *</label>
                   <select
                     value={formProduto.categoria}
                     onChange={(e) => setFormProduto({ ...formProduto, categoria: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl text-xs border border-stone-200 focus:outline-none focus:ring-2 focus:ring-caramel-500"
                   >
                     {CATEGORIAS.filter((c) => c !== 'Todas').map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
+                      <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
                 </div>
-
                 <div>
-                  <label className="text-xs font-bold text-stone-600 block mb-1">
-                    Unidade de Medida *
-                  </label>
+                  <label className="text-xs font-bold text-stone-600 block mb-1">Unidade *</label>
                   <select
                     value={formProduto.unidade}
                     onChange={(e) => setFormProduto({ ...formProduto, unidade: e.target.value })}
                     className="w-full px-3 py-2 rounded-xl text-xs border border-stone-200 focus:outline-none focus:ring-2 focus:ring-caramel-500"
                   >
                     {UNIDADES.map((u) => (
-                      <option key={u} value={u}>
-                        {u}
-                      </option>
+                      <option key={u} value={u}>{u}</option>
                     ))}
                   </select>
                 </div>
               </div>
 
               <div>
-                <label className="text-xs font-bold text-stone-600 block mb-1">
-                  Preço de Venda (R$) *
-                </label>
+                <label className="text-xs font-bold text-stone-600 block mb-1">Preço de Venda (R$) *</label>
                 <input
                   type="number"
                   step="0.01"
                   required
-                  placeholder="Ex: 120.00"
                   value={formProduto.preco}
                   onChange={(e) => setFormProduto({ ...formProduto, preco: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl text-xs border border-stone-200 focus:outline-none focus:ring-2 focus:ring-caramel-500"
@@ -479,12 +514,9 @@ export const ProductCatalog: React.FC = () => {
               </div>
 
               <div>
-                <label className="text-xs font-bold text-stone-600 block mb-1">
-                  Descrição / Detalhes dos Ingredientes
-                </label>
+                <label className="text-xs font-bold text-stone-600 block mb-1">Descrição</label>
                 <textarea
                   rows={2}
-                  placeholder="Ex: Massa leve de batata, recheio farto temperado com Catupiry original."
                   value={formProduto.descricao}
                   onChange={(e) => setFormProduto({ ...formProduto, descricao: e.target.value })}
                   className="w-full px-3 py-2 rounded-xl text-xs border border-stone-200 focus:outline-none focus:ring-2 focus:ring-caramel-500"

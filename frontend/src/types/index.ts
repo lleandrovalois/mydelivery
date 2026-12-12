@@ -11,13 +11,23 @@ export interface Product {
   updatedAt?: string;
 }
 
+export interface ClientAddress {
+  id: string;
+  clienteId?: string;
+  endereco: string;
+  lastUsedAt: string;
+  createdAt?: string;
+}
+
 export interface Client {
   id: string;
   nome: string;
   telefone: string;
   endereco?: string | null;
+  enderecos?: ClientAddress[];
   bairro?: string | null;
   cidade?: string | null;
+  botPausedUntil?: string | null;
   createdAt?: string;
   updatedAt?: string;
   _count?: {
@@ -57,6 +67,7 @@ export interface Order {
   status: OrderStatus;
   origem: 'WHATSAPP_BOT' | 'MANUAL';
   tipoEntrega: 'ENTREGA' | 'RETIRADA';
+  enderecoEntrega?: string | null;
   dataHoraEntrega: string;
   taxaEntrega: number;
   subtotal: number;
@@ -72,17 +83,46 @@ export interface Order {
   isAtrasado?: boolean;
 }
 
+export interface BairroTaxa {
+  bairro: string;
+  taxa: number;
+}
+
+export interface PublicBranding {
+  nomeLoja: string;
+  subtituloLoja: string;
+  nomeAtendenteBot: string;
+  percentualSinal: number;
+}
+
 export interface StoreSettings {
   id: string;
   nomeLoja: string;
+  subtituloLoja: string;
+  nomeAtendenteBot: string;
   telefoneLoja: string;
   chavePix: string;
+  bancoPix?: string | null;
   taxaEntregaPadrao: number;
+  percentualSinal: number;
+  taxasPorBairro?: string | null;
+  taxasPorBairroParsed?: BairroTaxa[];
+  horarioFuncionamento?: string | null;
+  antecedenciaMinimaHoras: number;
+  mensagemBoasVindasBot?: string | null;
+  permitirSimulador: boolean;
   evolutionApiUrl?: string | null;
   evolutionApiKey?: string | null;
+  evolutionApiKeyMasked?: string;
+  hasEvolutionApiKey?: boolean;
   evolutionInstance?: string | null;
   notificarWhatsAppStatus: boolean;
-  botApiKey: string;
+  botPausadoGlobal?: boolean;
+  botPausadoAte?: string | null;
+  botPausadoAtivo?: boolean;
+  botApiKey?: string;
+  botApiKeyMasked?: string;
+  hasBotApiKey?: boolean;
   updatedAt?: string;
 }
 
@@ -90,6 +130,9 @@ export interface DashboardStats {
   kpis: {
     faturamentoTotal: number;
     faturamentoHoje: number;
+    valorRecebido?: number;
+    valorAReceber?: number;
+    valorOrcamentosPendentes?: number;
     pedidosHoje: number;
     pendentesSinal: number;
     emProducao: number;

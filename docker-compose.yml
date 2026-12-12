@@ -1,0 +1,138 @@
+services:
+  delivery-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: delivery-backend
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:3011:3001'
+    env_file:
+      - ./backend/.env
+    environment:
+      - PORT=3001
+      - TZ=America/Sao_Paulo
+      - DATABASE_URL=file:/app/prisma/dev.db
+      - CORS_ORIGIN=https://delivery.klynner.com.br
+      - EVOLUTION_API_URL=http://delivery-evolution-api:8080
+      - EVOLUTION_API_KEY=${EVOLUTION_API_KEY}
+      - BOT_API_KEY=${BOT_API_KEY}
+    volumes:
+      - delivery_prisma_data:/app/prisma
+    mem_limit: 256m
+
+  delivery-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: delivery-frontend
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:3010:80'
+    environment:
+      - TZ=America/Sao_Paulo
+    depends_on:
+      - delivery-backend
+    mem_limit: 64m
+
+  delivery-evolution-db:
+    image: postgres:15-alpine
+    container_name: delivery-evolution-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: evolution
+      POSTGRES_PASSWORD: ${EVOLUTION_PG_PASSWORD}
+      POSTGRES_DB: evolution_db
+    volumes:
+      - delivery_evolution_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U evolution -d evolution_db']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 256m
+
+  delivery-evolution-redis:
+    image: redis:7-alpine
+    container_name: delivery-evolution-redis
+    restart: unless-stopped
+    command: ['redis-server', '--appendonly', 'yes', '--maxmemory', '48mb', '--maxmemory-policy', 'allkeys-lru']
+    volumes:
+      - delivery_evolution_redis_data:/data
+    mem_limit: 64m
+
+  delivery-evolution-api:
+    image: evoapicloud/evolution-api:latest
+    container_name: delivery-evolution-api
+    restart: unless-stopped
+    depends_on:
+      delivery-evolution-db:
+        condition: service_healthy
+      delivery-evolution-redis:
+        condition: service_started
+    ports:
+      - '127.0.0.1:8095:8080'
+    environment:
+      - SERVER_PORT=8080
+      - SERVER_URL=https://evolution.klynner.com.br
+      - CORS_ORIGIN=*
+      - CORS_METHODS=GET,POST,PUT,DELETE
+      - CORS_CREDENTIALS=true
+      - AUTHENTICATION_API_KEY=${EVOLUTION_API_KEY}
+      - DATABASE_ENABLED=true
+      - DATABASE_PROVIDER=postgresql
+      - DATABASE_CONNECTION_URI=postgresql://evolution:${EVOLUTION_PG_PASSWORD}@delivery-evolution-db:5432/evolution_db?schema=public
+      - DATABASE_SAVE_DATA_INSTANCE=true
+      - DATABASE_SAVE_DATA_NEW_MESSAGE=false
+      - DATABASE_SAVE_MESSAGE_UPDATE=false
+      - DATABASE_SAVE_DATA_CONTACTS=false
+      - DATABASE_SAVE_DATA_CHATS=false
+      - DATABASE_SAVE_DATA_HISTORIC=false
+      - REDIS_ENABLED=true
+      - REDIS_URI=redis://delivery-evolution-redis:6379
+      - CACHE_REDIS_ENABLED=true
+      - CACHE_REDIS_URI=redis://delivery-evolution-redis:6379
+    volumes:
+      - delivery_evolution_instances:/evolution/instances
+    mem_limit: 384m
+
+  delivery-n8n:
+    image: n8nio/n8n:latest
+    container_name: delivery-n8n
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:5678:5678'
+    environment:
+      - N8N_HOST=n8n.klynner.com.br
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=https
+      - NODE_ENV=production
+      - WEBHOOK_URL=https://n8n.klynner.com.br/
+      - GENERIC_TIMEZONE=America/Sao_Paulo
+      - TZ=America/Sao_Paulo
+      - APP_API_URL=http://delivery-backend:3001
+      - BOT_API_KEY=${BOT_API_KEY}
+      - EVOLUTION_API_URL=http://delivery-evolution-api:8080
+      - EVOLUTION_API_KEY=${EVOLUTION_API_KEY}
+      - N8N_WEBHOOK_SECRET=${N8N_WEBHOOK_SECRET}
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=168
+      - EXECUTIONS_DATA_PRUNE_MAX_COUNT=2000
+      - DB_SQLITE_VACUUM_ON_STARTUP=true
+    volumes:
+      - delivery_n8n_data:/home/node/.n8n
+    mem_limit: 640m
+
+volumes:
+  delivery_prisma_data:
+    driver: local
+  delivery_evolution_pg_data:
+    driver: local
+  delivery_evolution_redis_data:
+    driver: local
+  delivery_evolution_instances:
+    driver: local
+  delivery_n8n_data:
+    driver: local
