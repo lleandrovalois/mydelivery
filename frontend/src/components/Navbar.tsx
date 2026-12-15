@@ -13,6 +13,7 @@ import {
   MessageCircle,
   PauseCircle,
   PlayCircle,
+  BarChart3,
 } from 'lucide-react';
 import { WhatsAppStatus } from '../services/api.ts';
 
@@ -50,14 +51,15 @@ export const Navbar: React.FC<NavbarProps> = ({
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     {
       id: 'kanban',
-      label: 'Quadro Kanban',
+      label: 'Kanban',
       icon: Columns3,
-      badge: newQuotesCount > 0 ? `${newQuotesCount} novo(s)` : undefined,
+      badge: newQuotesCount > 0 ? `${newQuotesCount}` : undefined,
       badgeColor: 'bg-emerald-600 text-white',
     },
-    { id: 'cozinha', label: 'Cozinha (Produção)', icon: ChefHat },
-    { id: 'catalogo', label: 'Cardápio & Clientes', icon: CakeSlice },
-    { id: 'configuracoes', label: 'Configurações & Bot', icon: Bot },
+    { id: 'cozinha', label: 'Cozinha', icon: ChefHat },
+    { id: 'relatorios', label: 'Relatórios', icon: BarChart3 },
+    { id: 'catalogo', label: 'Cardápio', icon: CakeSlice },
+    { id: 'configuracoes', label: 'Configurações', icon: Bot },
   ];
 
   const waConnected = whatsappStatus?.connected;

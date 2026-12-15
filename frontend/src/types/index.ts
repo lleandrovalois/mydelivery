@@ -284,3 +284,109 @@ export interface ProductionConsolidatedResponse {
   itensConsolidados: ProductionConsolidatedItem[];
   pedidos: Order[];
 }
+
+export interface AnalyticalTransaction extends Order {
+  financeiro: {
+    isValido: boolean;
+    valorBruto: number;
+    valorRecebido: number;
+    valorAReceber: number;
+    valorEstornoPendente: number;
+    valorEstornado: number;
+    valorLiquidoCaixa: number;
+  };
+}
+
+export interface AnalyticalReportData {
+  geradoEm: string;
+  filtros: {
+    periodo: string;
+    dataInicio: string | null;
+    dataFim: string | null;
+    status: string;
+    statusPagamento: string;
+    formaPagamento: string;
+    origem: string;
+    tipoEntrega: string;
+    search: string;
+  };
+  resumo: {
+    totalTransacoes: number;
+    pedidosValidos: number;
+    pedidosConcluidos: number;
+    pedidosCancelados: number;
+    pedidosAguardandoEstorno: number;
+    orcamentosAbertos: number;
+    faturamentoBruto: number;
+    subtotalProdutos: number;
+    totalTaxasEntrega: number;
+    valorOrcamentosAbertos: number;
+    totalEntradasRecebidas: number;
+    totalAReceber: number;
+    totalEstornosPendentes: number;
+    totalEstornado: number;
+    receitaLiquidaCaixa: number;
+    receitaLiquidaDisponivel: number;
+    ticketMedio: number;
+    taxaCancelamento: number;
+  };
+  porFormaPagamento: {
+    forma: string;
+    quantidade: number;
+    faturamentoBruto: number;
+    recebido: number;
+    estornado: number;
+    estornoPendente: number;
+    liquido: number;
+    percentual: number;
+  }[];
+  porStatus: {
+    status: OrderStatus;
+    quantidade: number;
+    valorTotal: number;
+    valorDevolucao: number;
+  }[];
+  porOrigem: {
+    origem: string;
+    quantidade: number;
+    pedidosValidos: number;
+    faturamentoBruto: number;
+    recebido: number;
+    percentual: number;
+  }[];
+  porTipoEntrega: {
+    tipoEntrega: string;
+    quantidade: number;
+    faturamentoBruto: number;
+    totalTaxas: number;
+  }[];
+  evolucaoDiaria: {
+    data: string;
+    label: string;
+    totalPedidos: number;
+    pedidosValidos: number;
+    cancelados: number;
+    faturamentoBruto: number;
+    recebido: number;
+    estornado: number;
+    estornoPendente: number;
+    liquido: number;
+  }[];
+  rankingProdutos: {
+    nomeProduto: string;
+    unidade: string;
+    quantidadeTotal: number;
+    pedidosCount: number;
+    faturamento: number;
+    percentual: number;
+  }[];
+  rankingClientes: {
+    clienteId: string;
+    nome: string;
+    telefone: string;
+    pedidosValidos: number;
+    faturamentoTotal: number;
+    ticketMedio: number;
+  }[];
+  transacoes: AnalyticalTransaction[];
+}

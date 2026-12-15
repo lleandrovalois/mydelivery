@@ -11,6 +11,7 @@ import {
   PublicBranding,
   DashboardStats,
   ProductionConsolidatedResponse,
+  AnalyticalReportData,
 } from '../types/index.ts';
 
 const API_BASE = '/api';
@@ -197,6 +198,37 @@ export const api = {
   async getStats(periodo: string = 'todos'): Promise<DashboardStats> {
     const res = await apiFetch(`${API_BASE}/estatisticas/resumo?periodo=${encodeURIComponent(periodo)}`);
     if (!res.ok) throw new Error('Falha ao buscar estatísticas');
+    return res.json();
+  },
+
+  async getAnalyticalReport(params?: {
+    periodo?: string;
+    dataInicio?: string;
+    dataFim?: string;
+    status?: string;
+    statusPagamento?: string;
+    formaPagamento?: string;
+    origem?: string;
+    tipoEntrega?: string;
+    search?: string;
+  }): Promise<AnalyticalReportData> {
+    const query = new URLSearchParams();
+    if (params?.periodo) query.append('periodo', params.periodo);
+    if (params?.dataInicio) query.append('dataInicio', params.dataInicio);
+    if (params?.dataFim) query.append('dataFim', params.dataFim);
+    if (params?.status && params.status !== 'ALL') query.append('status', params.status);
+    if (params?.statusPagamento && params.statusPagamento !== 'ALL') {
+      query.append('statusPagamento', params.statusPagamento);
+    }
+    if (params?.formaPagamento && params.formaPagamento !== 'ALL') {
+      query.append('formaPagamento', params.formaPagamento);
+    }
+    if (params?.origem && params.origem !== 'ALL') query.append('origem', params.origem);
+    if (params?.tipoEntrega && params.tipoEntrega !== 'ALL') query.append('tipoEntrega', params.tipoEntrega);
+    if (params?.search) query.append('search', params.search);
+
+    const res = await apiFetch(`${API_BASE}/estatisticas/relatorio-analitico?${query.toString()}`);
+    if (!res.ok) throw new Error('Falha ao gerar relatório analítico');
     return res.json();
   },
 

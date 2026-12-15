@@ -4,6 +4,7 @@ import { LoginScreen } from './components/LoginScreen.tsx';
 import { Dashboard } from './components/Dashboard.tsx';
 import { KanbanBoard } from './components/KanbanBoard.tsx';
 import { ProductionList } from './components/ProductionList.tsx';
+import { AnalyticalReport } from './components/AnalyticalReport.tsx';
 import { ProductCatalog } from './components/ProductCatalog.tsx';
 import { SettingsAndBot } from './components/SettingsAndBot.tsx';
 import { OrderModal } from './components/OrderModal.tsx';
@@ -57,6 +58,7 @@ function AdminApp() {
   const [isNewOrderOpen, setIsNewOrderOpen] = useState(false);
 
   const [isConnectedSSE, setIsConnectedSSE] = useState(false);
+  const [reportRefreshTick, setReportRefreshTick] = useState(0);
   const [botPauseBusy, setBotPauseBusy] = useState(false);
   const [pauseTick, setPauseTick] = useState(0);
   const [newOrderToast, setNewOrderToast] = useState<Order | null>(null);
@@ -189,6 +191,7 @@ function AdminApp() {
             setOrders((prev) => (prev.some((o) => o.id === newOrder.id) ? prev : [newOrder, ...prev]));
             setNewOrderToast(newOrder);
             setTimeout(() => setNewOrderToast(null), 8000);
+            setReportRefreshTick((t) => t + 1);
             api.getStats(statsPeriodo).then(setStats).catch(() => {});
           } catch (err) {
             console.error('Erro ao processar NEW_ORDER via SSE:', err);
@@ -200,6 +203,7 @@ function AdminApp() {
             const updated: Order = JSON.parse(e.data);
             setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
             setSelectedOrder((prev) => (prev && prev.id === updated.id ? updated : prev));
+            setReportRefreshTick((t) => t + 1);
             api.getStats(statsPeriodo).then(setStats).catch(() => {});
           } catch (err) {
             console.error('Erro ao processar ORDER_UPDATED via SSE:', err);
@@ -211,6 +215,7 @@ function AdminApp() {
             const { id } = JSON.parse(e.data);
             setOrders((prev) => prev.filter((o) => o.id !== id));
             setSelectedOrder((prev) => (prev && prev.id === id ? null : prev));
+            setReportRefreshTick((t) => t + 1);
             api.getStats(statsPeriodo).then(setStats).catch(() => {});
           } catch (err) {
             console.error(err);
@@ -486,6 +491,15 @@ function AdminApp() {
         )}
 
         {currentTab === 'cozinha' && <ProductionList />}
+
+        {currentTab === 'relatorios' && (
+          <AnalyticalReport
+            nomeLoja={nomeLoja}
+            percentualSinal={percentualSinal}
+            refreshTrigger={reportRefreshTick}
+            onSelectOrder={(order) => setSelectedOrder(order)}
+          />
+        )}
 
         {currentTab === 'catalogo' && (
           <ProductCatalog
