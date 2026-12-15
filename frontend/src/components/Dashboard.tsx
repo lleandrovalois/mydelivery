@@ -10,6 +10,7 @@ import {
   Calendar,
   ArrowRight,
   Eye,
+  RotateCcw,
 } from 'lucide-react';
 import { DashboardStats, Order } from '../types/index.ts';
 import { formatCurrency, formatDateTime } from '../services/api.ts';
@@ -88,6 +89,34 @@ export const Dashboard: React.FC<DashboardProps> = ({
           <Bot className="w-64 h-64 text-caramel-200" />
         </div>
       </div>
+
+      {/* Alerta de Estornos Pendentes (aparece somente quando houver devoluções na fila) */}
+      {(kpis.aguardandoEstorno ?? 0) > 0 && (
+        <div className="bg-orange-50 border-2 border-orange-300 rounded-2xl p-4 sm:p-5 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center space-x-3">
+            <div className="w-11 h-11 rounded-xl bg-orange-600 text-white flex items-center justify-center shrink-0">
+              <RotateCcw className="w-5 h-5" />
+            </div>
+            <div>
+              <span className="text-[11px] font-extrabold uppercase tracking-wider text-orange-700 block">
+                Devoluções / Estornos Pendentes
+              </span>
+              <p className="text-sm font-extrabold text-orange-950">
+                {kpis.aguardandoEstorno} pedido(s) cancelado(s) aguardando devolução — Total a devolver:{' '}
+                <span className="text-orange-700">{formatCurrency(kpis.valorAguardandoEstorno ?? 0)}</span>
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onGoToKanban}
+            className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold shadow-sm transition-colors shrink-0"
+          >
+            <span>Resolver no Kanban</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Grid de KPIs Financeiros e Operacionais */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
@@ -319,6 +348,12 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 <span>Concluídos & Entregues</span>
                 <span className="font-bold">{contagemStatus?.CONCLUIDO || 0}</span>
               </div>
+              {(contagemStatus?.AGUARDANDO_ESTORNO || 0) > 0 && (
+                <div className="flex items-center justify-between py-1.5 px-3 rounded-lg bg-orange-100 text-orange-900 font-bold">
+                  <span>Aguardando Devolução</span>
+                  <span>{contagemStatus?.AGUARDANDO_ESTORNO || 0}</span>
+                </div>
+              )}
               {(contagemStatus?.CANCELADO || 0) > 0 && (
                 <div className="flex items-center justify-between py-1.5 px-3 rounded-lg bg-rose-50 text-rose-900 font-medium">
                   <span>Cancelados</span>

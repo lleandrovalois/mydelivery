@@ -17,6 +17,9 @@ import {
   Check,
   ExternalLink,
   CheckCircle2,
+  RotateCcw,
+  KeyRound,
+  XCircle,
 } from 'lucide-react';
 import { Courier, Order, OrderStatus, PaymentStatus } from '../types/index.ts';
 import {
@@ -78,6 +81,19 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const [sendingIncidentMsg, setSendingIncidentMsg] = useState(false);
   const [incidentFeedback, setIncidentFeedback] = useState<string | null>(null);
 
+  // Estados do Fluxo de Cancelamento e Devolução / Estorno
+  const [showCancelForm, setShowCancelForm] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelPixKey, setCancelPixKey] = useState('');
+  const [cancellingOrder, setCancellingOrder] = useState(false);
+
+  const [refundPixKey, setRefundPixKey] = useState('');
+  const [refundObs, setRefundObs] = useState('');
+  const [savingRefundInfo, setSavingRefundInfo] = useState(false);
+  const [confirmingRefund, setConfirmingRefund] = useState(false);
+  const [refundFeedback, setRefundFeedback] = useState<string | null>(null);
+  const [copiedRefundPix, setCopiedRefundPix] = useState(false);
+
   useEffect(() => {
     api.getCouriers().then((list) => setCouriers(list.filter((c) => c.ativo))).catch(() => {});
   }, []);
@@ -96,6 +112,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       setIncidentFeedback(null);
       setEditing(false);
       setConfirmDelete(false);
+      setShowCancelForm(false);
+      setCancelReason('');
+      setCancelPixKey(order.chavePixEstorno || '');
+      setRefundPixKey(order.chavePixEstorno || '');
+      setRefundObs(order.estornoObs || '');
+      setRefundFeedback(null);
       if (order.ocorrenciaMotivo) {
         setIncidentMsg(
           `Olá, *${order.cliente.nome}*! Aqui é da *${nomeLoja}* sobre a entrega do seu pedido *${order.numero}*.\n\n` +
@@ -107,9 +129,75 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         setIncidentMsg('');
       }
     }
-  }, [order?.id, order?.ocorrenciaMotivo, order?.ocorrenciaObs, nomeLoja]);
+  }, [order?.id, order?.ocorrenciaMotivo, order?.ocorrenciaObs, order?.chavePixEstorno, order?.estornoObs, nomeLoja]);
 
   if (!order) return null;
+
+  const exactPaidAmount =
+    order.statusPagamento === 'PAGO_INTEGRAL'
+      ? Math.round(order.total * 100) / 100
+      : order.statusPagamento === 'SINAL_PAGO'
+      ? Math.round(order.valorSinal * 100) / 100
+      : 0;
+  const isRefundPending = order.status === 'AGUARDANDO_ESTORNO';
+  const isCancelled = order.status === 'CANCELADO';
+
+  const handleConfirmCancelOrder = async () => {
+    try {
+      setCancellingOrder(true);
+      const updated = await api.cancelOrder(order.id, {
+        motivo: cancelReason.trim() || undefined,
+        chavePixEstorno: cancelPixKey.trim() || undefined,
+      });
+      if (onOrderMutated) onOrderMutated(updated);
+      setShowCancelForm(false);
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao cancelar pedido');
+    } finally {
+      setCancellingOrder(false);
+    }
+  };
+
+  const handleSaveRefundInfo = async () => {
+    try {
+      setSavingRefundInfo(true);
+      setRefundFeedback(null);
+      const updated = await api.updateOrderRefund(order.id, {
+        chavePixEstorno: refundPixKey.trim(),
+        estornoObs: refundObs.trim(),
+      });
+      if (onOrderMutated) onOrderMutated(updated);
+      setRefundFeedback('Chave Pix / observação de estorno salva com sucesso!');
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao salvar chave Pix');
+    } finally {
+      setSavingRefundInfo(false);
+    }
+  };
+
+  const handleConfirmRefundCompleted = async () => {
+    try {
+      setConfirmingRefund(true);
+      setRefundFeedback(null);
+      const updated = await api.confirmOrderRefund(order.id, {
+        chavePixEstorno: refundPixKey.trim() || undefined,
+        estornoObs: refundObs.trim() || undefined,
+      });
+      if (onOrderMutated) onOrderMutated(updated);
+    } catch (err: any) {
+      alert(err?.message || 'Erro ao confirmar devolução');
+    } finally {
+      setConfirmingRefund(false);
+    }
+  };
+
+  const handleCopyRefundPix = () => {
+    const key = refundPixKey.trim();
+    if (!key) return;
+    navigator.clipboard.writeText(key);
+    setCopiedRefundPix(true);
+    setTimeout(() => setCopiedRefundPix(false), 2500);
+  };
 
   const orderDeliveryAddress = order.enderecoEntrega || order.cliente.endereco || '';
   const recentAddresses = (order.cliente.enderecos || []).map((a) => a.endereco).filter(Boolean);
@@ -313,9 +401,155 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
           )}
 
+          {/* Painel de Devolução / Estorno Pendente */}
+          {isRefundPending && (
+            <div className="bg-orange-50 border-2 border-orange-300 p-4 rounded-2xl shadow-sm space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-orange-700 flex items-center space-x-1.5">
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Aguardando Devolução / Estorno</span>
+                  </span>
+                  <p className="text-lg font-extrabold text-orange-950 mt-1">
+                    Valor exato a devolver: {formatCurrency(order.valorDevolucao || 0)}
+                  </p>
+                  <p className="text-[11px] text-orange-800 mt-0.5">
+                    Valor fixo correspondente exatamente ao que o cliente pagou.
+                    {order.canceladoEm ? ` Cancelado em ${formatDateTime(order.canceladoEm)}` : ''}
+                    {order.canceladoPor === 'CLIENTE_BOT'
+                      ? ' (via WhatsApp Bot)'
+                      : order.canceladoPor === 'LOJA'
+                      ? ' (pela loja)'
+                      : ''}
+                    .
+                  </p>
+                  {order.motivoCancelamento && (
+                    <p className="text-xs text-orange-950 mt-1">
+                      <strong>Motivo:</strong> {order.motivoCancelamento}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2.5 pt-2 border-t border-orange-200">
+                <div>
+                  <label className="text-[11px] font-bold text-orange-900 flex items-center space-x-1 mb-1">
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Chave Pix do Cliente para Devolução</span>
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      placeholder="CPF, e-mail, telefone ou chave aleatória do cliente..."
+                      value={refundPixKey}
+                      onChange={(e) => setRefundPixKey(e.target.value)}
+                      className="flex-1 px-3 py-2 rounded-xl text-xs border border-orange-200 bg-white focus:outline-none focus:ring-2 focus:ring-orange-500 font-mono"
+                    />
+                    {refundPixKey.trim() && (
+                      <button
+                        type="button"
+                        onClick={handleCopyRefundPix}
+                        className="inline-flex items-center space-x-1 px-2.5 py-2 rounded-xl bg-white border border-orange-200 text-orange-800 hover:bg-orange-100 text-xs font-bold shrink-0"
+                        title="Copiar chave Pix do cliente"
+                      >
+                        {copiedRefundPix ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                        <span>{copiedRefundPix ? 'Copiada' : 'Copiar'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={savingRefundInfo}
+                      onClick={handleSaveRefundInfo}
+                      className="inline-flex items-center space-x-1 px-3 py-2 rounded-xl bg-orange-200 hover:bg-orange-300 text-orange-950 text-xs font-bold shrink-0"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{savingRefundInfo ? '...' : 'Salvar'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold text-orange-900 block mb-1">
+                    Observação / Referência do Comprovante (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex.: ID do Pix devolvido, banco ou observação..."
+                    value={refundObs}
+                    onChange={(e) => setRefundObs(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl text-xs border border-orange-200 bg-white focus:outline-none focus:ring-2 focus:ring-orange-500"
+                  />
+                </div>
+
+                {refundFeedback && (
+                  <p className="text-xs font-bold text-emerald-700">{refundFeedback}</p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={confirmingRefund}
+                    onClick={handleConfirmRefundCompleted}
+                    className="inline-flex items-center space-x-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-sm transition-colors"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>
+                      {confirmingRefund
+                        ? 'Confirmando Devolução...'
+                        : `Confirmar Devolução de ${formatCurrency(order.valorDevolucao || 0)}`}
+                    </span>
+                  </button>
+
+                  {!refundPixKey.trim() && (
+                    <a
+                      href={buildWhatsAppUrl(
+                        order.cliente.telefone,
+                        `Olá, ${order.cliente.nome}! Aqui é da *${nomeLoja}* sobre o cancelamento do pedido *${order.numero}*. Para realizarmos a devolução de *${formatCurrency(
+                          order.valorDevolucao || 0
+                        )}*, poderia nos informar sua *chave Pix*?`
+                      )}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center space-x-1.5 px-3 py-2.5 rounded-xl bg-white border border-orange-300 text-orange-900 hover:bg-orange-100 text-xs font-bold"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>Pedir Chave Pix no WhatsApp</span>
+                    </a>
+                  )}
+                </div>
+                <p className="text-[11px] text-orange-800">
+                  Ao confirmar a devolução, o pedido será movido para <strong>Cancelados (Estornado)</strong> e o cliente receberá a confirmação no WhatsApp.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Resumo de Estorno Concluído */}
+          {isCancelled && order.statusPagamento === 'ESTORNADO' && (
+            <div className="bg-teal-50 border border-teal-300 p-4 rounded-2xl shadow-sm space-y-1">
+              <span className="text-xs font-extrabold uppercase tracking-wider text-teal-800 flex items-center space-x-1.5">
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Devolução / Estorno Concluído</span>
+              </span>
+              <p className="text-sm font-extrabold text-teal-950">
+                Valor devolvido: {formatCurrency(order.valorDevolucao || 0)}
+                {order.estornadoEm ? ` em ${formatDateTime(order.estornadoEm)}` : ''}
+              </p>
+              {order.chavePixEstorno && (
+                <p className="text-xs text-teal-900 font-mono">Chave Pix: {order.chavePixEstorno}</p>
+              )}
+              {order.estornoObs && (
+                <p className="text-xs text-teal-800">Referência: {order.estornoObs}</p>
+              )}
+              {order.motivoCancelamento && (
+                <p className="text-xs text-stone-600">Motivo do cancelamento: {order.motivoCancelamento}</p>
+              )}
+            </div>
+          )}
+
           {/* Status Kanban */}
-          <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm">
-            <label className="text-xs font-bold uppercase tracking-wider text-stone-400 block mb-2">
+          <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-3">
+            <label className="text-xs font-bold uppercase tracking-wider text-stone-400 block">
               Status Atual do Pedido
             </label>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -325,18 +559,40 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 { id: 'EM_PRODUCAO', label: '3. Em Produção' },
                 { id: 'PRONTO_ENTREGA', label: '4. Pronto / Saiu' },
                 { id: 'CONCLUIDO', label: '5. Concluído' },
-                { id: 'CANCELADO', label: 'Cancelar Pedido' },
+                {
+                  id: 'CANCELADO',
+                  label: isRefundPending
+                    ? 'Aguardando Devolução'
+                    : isCancelled
+                    ? 'Cancelado'
+                    : 'Cancelar Pedido',
+                },
               ].map((st) => {
-                const isActive = order.status === st.id;
+                const isCancelBtn = st.id === 'CANCELADO';
+                const isActive = isCancelBtn ? isCancelled || isRefundPending : order.status === st.id;
                 return (
                   <button
                     key={st.id}
-                    onClick={() => onUpdateStatus(order.id, st.id as OrderStatus)}
+                    type="button"
+                    onClick={() => {
+                      if (isCancelBtn) {
+                        if (!isCancelled && !isRefundPending) {
+                          setShowCancelForm((prev) => !prev);
+                        }
+                        return;
+                      }
+                      setShowCancelForm(false);
+                      onUpdateStatus(order.id, st.id as OrderStatus);
+                    }}
                     className={`px-3 py-2 rounded-xl text-xs font-bold transition-all text-left ${
                       isActive
-                        ? st.id === 'CANCELADO'
-                          ? 'bg-rose-600 text-white shadow-sm'
+                        ? isCancelBtn
+                          ? isRefundPending
+                            ? 'bg-orange-600 text-white shadow-sm'
+                            : 'bg-rose-600 text-white shadow-sm'
                           : 'bg-chocolate-700 text-white shadow-sm ring-2 ring-chocolate-700/30'
+                        : isCancelBtn
+                        ? 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200'
                         : 'bg-stone-50 hover:bg-stone-100 text-stone-700 border border-stone-200'
                     }`}
                   >
@@ -345,6 +601,101 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 );
               })}
             </div>
+
+            {/* Painel de Confirmação de Cancelamento */}
+            {showCancelForm && !isCancelled && !isRefundPending && (
+              <div className="mt-2 p-4 rounded-2xl bg-rose-50 border-2 border-rose-200 space-y-3 animate-fadeIn">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-extrabold uppercase tracking-wider text-rose-800 flex items-center space-x-1.5">
+                    <XCircle className="w-4 h-4" />
+                    <span>Confirmar Cancelamento do Pedido {order.numero}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowCancelForm(false)}
+                    className="text-rose-500 hover:text-rose-700"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {exactPaidAmount > 0 ? (
+                  <div className="p-3 rounded-xl bg-orange-100 border border-orange-300 text-xs text-orange-950 space-y-1">
+                    <p className="font-extrabold flex items-center space-x-1.5">
+                      <RotateCcw className="w-4 h-4 text-orange-700 shrink-0" />
+                      <span>
+                        Este pedido possui pagamento de {formatCurrency(exactPaidAmount)} registrado!
+                      </span>
+                    </p>
+                    <p className="text-[11px] text-orange-900">
+                      Ao cancelar, ele será enviado automaticamente para a fila{' '}
+                      <strong>Devolução / Estorno</strong> com o valor exato de{' '}
+                      <strong>{formatCurrency(exactPaidAmount)}</strong> a devolver.
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-rose-900">
+                    Nenhum pagamento registrado neste pedido. Ele será movido diretamente para{' '}
+                    <strong>Cancelados</strong>.
+                  </p>
+                )}
+
+                <div>
+                  <label className="text-[11px] font-bold text-rose-900 block mb-1">
+                    Motivo do cancelamento (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Ex.: Cliente desistiu, mudança de data, falta de ingrediente..."
+                    value={cancelReason}
+                    onChange={(e) => setCancelReason(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl text-xs border border-rose-200 bg-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+                  />
+                </div>
+
+                {exactPaidAmount > 0 && (
+                  <div>
+                    <label className="text-[11px] font-bold text-orange-900 flex items-center space-x-1 mb-1">
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>Chave Pix do cliente para devolução (pode informar agora ou depois)</span>
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="CPF, e-mail, telefone ou chave aleatória do cliente..."
+                      value={cancelPixKey}
+                      onChange={(e) => setCancelPixKey(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl text-xs border border-orange-200 bg-white focus:outline-none focus:ring-2 focus:ring-orange-500 font-mono"
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowCancelForm(false)}
+                    className="px-3 py-2 rounded-xl text-xs font-semibold bg-white border border-stone-200 text-stone-700 hover:bg-stone-100"
+                  >
+                    Voltar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={cancellingOrder}
+                    onClick={handleConfirmCancelOrder}
+                    className={`px-4 py-2 rounded-xl text-xs font-extrabold text-white shadow-sm ${
+                      exactPaidAmount > 0
+                        ? 'bg-orange-600 hover:bg-orange-700'
+                        : 'bg-rose-600 hover:bg-rose-700'
+                    }`}
+                  >
+                    {cancellingOrder
+                      ? 'Cancelando...'
+                      : exactPaidAmount > 0
+                      ? 'Cancelar e Enviar p/ Devolução'
+                      : 'Confirmar Cancelamento'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Dados do Cliente e Entrega / Edição */}
@@ -548,7 +899,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           )}
 
           {/* Despacho & Link Mágico do Entregador */}
-          {order.tipoEntrega === 'ENTREGA' && order.status !== 'CONCLUIDO' && order.status !== 'CANCELADO' && (
+          {order.tipoEntrega === 'ENTREGA' &&
+            order.status !== 'CONCLUIDO' &&
+            order.status !== 'CANCELADO' &&
+            order.status !== 'AGUARDANDO_ESTORNO' && (
             <div className="bg-white p-4 rounded-2xl border border-purple-200 shadow-sm space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold uppercase tracking-wider text-purple-800 flex items-center space-x-1.5">
@@ -687,46 +1041,48 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           </div>
 
           {/* Pagamento */}
-          <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-3">
-            <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">
-              Gerenciar Pagamento ({order.formaPagamento})
-            </span>
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                onClick={() => onUpdatePayment(order.id, 'PENDENTE')}
-                className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
-                  order.statusPagamento === 'PENDENTE'
-                    ? 'bg-amber-100 border-amber-300 text-amber-900 ring-2 ring-amber-400/30'
-                    : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
-                }`}
-              >
-                Pendente
-              </button>
-              <button
-                onClick={() => onUpdatePayment(order.id, 'SINAL_PAGO')}
-                className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
-                  order.statusPagamento === 'SINAL_PAGO'
-                    ? 'bg-blue-100 border-blue-300 text-blue-900 ring-2 ring-blue-400/30'
-                    : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
-                }`}
-              >
-                Sinal {percentualSinal}% Pago
-              </button>
-              <button
-                onClick={() => onUpdatePayment(order.id, 'PAGO_INTEGRAL')}
-                className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
-                  order.statusPagamento === 'PAGO_INTEGRAL'
-                    ? 'bg-emerald-100 border-emerald-300 text-emerald-900 ring-2 ring-emerald-400/30'
-                    : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
-                }`}
-              >
-                100% Quitado
-              </button>
+          {!isRefundPending && !isCancelled && (
+            <div className="bg-white p-4 rounded-2xl border border-warmborder shadow-sm space-y-3">
+              <span className="text-xs font-bold uppercase tracking-wider text-stone-400 block">
+                Gerenciar Pagamento ({order.formaPagamento})
+              </span>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  onClick={() => onUpdatePayment(order.id, 'PENDENTE')}
+                  className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
+                    order.statusPagamento === 'PENDENTE'
+                      ? 'bg-amber-100 border-amber-300 text-amber-900 ring-2 ring-amber-400/30'
+                      : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                  }`}
+                >
+                  Pendente
+                </button>
+                <button
+                  onClick={() => onUpdatePayment(order.id, 'SINAL_PAGO')}
+                  className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
+                    order.statusPagamento === 'SINAL_PAGO'
+                      ? 'bg-blue-100 border-blue-300 text-blue-900 ring-2 ring-blue-400/30'
+                      : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                  }`}
+                >
+                  Sinal {percentualSinal}% Pago
+                </button>
+                <button
+                  onClick={() => onUpdatePayment(order.id, 'PAGO_INTEGRAL')}
+                  className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all ${
+                    order.statusPagamento === 'PAGO_INTEGRAL'
+                      ? 'bg-emerald-100 border-emerald-300 text-emerald-900 ring-2 ring-emerald-400/30'
+                      : 'bg-stone-50 border-stone-200 text-stone-600 hover:bg-stone-100'
+                  }`}
+                >
+                  100% Quitado
+                </button>
+              </div>
+              <p className="text-[11px] text-stone-400">
+                Ao marcar <strong>Sinal {percentualSinal}% Pago</strong> ou <strong>100% Quitado</strong>, o cliente recebe automaticamente a confirmação no WhatsApp.
+              </p>
             </div>
-            <p className="text-[11px] text-stone-400">
-              Ao marcar <strong>Sinal {percentualSinal}% Pago</strong> ou <strong>100% Quitado</strong>, o cliente recebe automaticamente a confirmação no WhatsApp.
-            </p>
-          </div>
+          )}
 
           {order.observacoesGerais && !editing && (
             <div className="bg-amber-50/50 p-4 rounded-2xl border border-amber-200/60">

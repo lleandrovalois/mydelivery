@@ -8,8 +8,10 @@ import {
   buildExactPhoneVariants,
   cleanAddressText,
   computeDeposit,
+  computePaidAmount,
   createOrderWithUniqueNumber,
   formatBRL,
+  formatNowBr,
   isValidDeliveryAddress,
   recordClientAddress,
 } from '../utils/orderHelpers.js';
@@ -20,10 +22,17 @@ const VALID_STATUS = new Set([
   'EM_PRODUCAO',
   'PRONTO_ENTREGA',
   'CONCLUIDO',
+  'AGUARDANDO_ESTORNO',
   'CANCELADO',
 ]);
 
-const VALID_PAYMENT_STATUS = new Set(['PENDENTE', 'SINAL_PAGO', 'PAGO_INTEGRAL']);
+const VALID_PAYMENT_STATUS = new Set([
+  'PENDENTE',
+  'SINAL_PAGO',
+  'PAGO_INTEGRAL',
+  'ESTORNO_PENDENTE',
+  'ESTORNADO',
+]);
 
 const ORDER_INCLUDE = {
   cliente: {
@@ -325,13 +334,40 @@ export const ordersController = {
         return res.status(404).json({ error: 'Pedido não encontrado' });
       }
 
-      const statusMudou = pedidoValido.status !== status;
+      // Garante que qualquer cancelamento de pedido já pago passe pela fila AGUARDANDO_ESTORNO
+      let targetStatus = status;
+      const extraData: any = {};
+
+      if (status === 'CANCELADO' && pedidoValido.status !== 'CANCELADO') {
+        const valorPago = computePaidAmount(pedidoValido);
+        if (valorPago > 0 && pedidoValido.statusPagamento !== 'ESTORNADO') {
+          targetStatus = 'AGUARDANDO_ESTORNO';
+          extraData.statusPagamento = 'ESTORNO_PENDENTE';
+          extraData.valorDevolucao = valorPago;
+          extraData.canceladoEm = pedidoValido.canceladoEm || new Date();
+          extraData.canceladoPor = pedidoValido.canceladoPor || 'LOJA';
+          extraData.statusAnteriorCancelamento =
+            pedidoValido.statusAnteriorCancelamento || pedidoValido.status;
+          extraData.driverLat = null;
+          extraData.driverLng = null;
+        } else {
+          extraData.canceladoEm = pedidoValido.canceladoEm || new Date();
+          extraData.canceladoPor = pedidoValido.canceladoPor || 'LOJA';
+          extraData.statusAnteriorCancelamento =
+            pedidoValido.statusAnteriorCancelamento || pedidoValido.status;
+          extraData.driverLat = null;
+          extraData.driverLng = null;
+        }
+      }
+
+      const statusMudou = pedidoValido.status !== targetStatus;
 
       const pedidoAtualizado = await prisma.order.update({
         where: { id },
         data: {
-          status,
-          ...(status === 'CONCLUIDO' ? { entregueEm: new Date(), driverLat: null, driverLng: null } : {}),
+          status: targetStatus,
+          ...(targetStatus === 'CONCLUIDO' ? { entregueEm: new Date(), driverLat: null, driverLng: null } : {}),
+          ...extraData,
         },
         include: ORDER_INCLUDE,
       });
@@ -340,7 +376,7 @@ export const ordersController = {
       emitTrackingUpdate(pedidoAtualizado.trackingToken);
 
       if (statusMudou) {
-        evolutionService.notifyOrderStatus(id, status).catch((err) =>
+        evolutionService.notifyOrderStatus(id, targetStatus).catch((err) =>
           console.error('Erro ao disparar notificação Evolution:', err)
         );
       }
@@ -349,6 +385,160 @@ export const ordersController = {
     } catch (error) {
       console.error('Erro ao atualizar status:', error);
       return res.status(500).json({ error: 'Erro ao atualizar status' });
+    }
+  },
+
+  async cancelarPedido(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const motivoLimpo = String(req.body?.motivo || '').trim();
+      const chavePixLimpa = String(req.body?.chavePixEstorno || req.body?.chavePix || '').trim();
+
+      const existing = await prisma.order.findUnique({ where: { id } });
+      if (!existing) {
+        return res.status(404).json({ error: 'Pedido não encontrado' });
+      }
+      if (existing.status === 'CANCELADO') {
+        return res.status(400).json({ error: 'Este pedido já está cancelado.' });
+      }
+      if (existing.status === 'AGUARDANDO_ESTORNO') {
+        return res.status(400).json({ error: 'Este pedido já está na fila de Devolução / Estorno.' });
+      }
+
+      const valorPago = computePaidAmount(existing);
+      const precisaEstorno = valorPago > 0;
+      const targetStatus = precisaEstorno ? 'AGUARDANDO_ESTORNO' : 'CANCELADO';
+
+      const notaCancelamento = `[Cancelado pela loja em ${formatNowBr()}${
+        motivoLimpo ? ` — Motivo: ${motivoLimpo}` : ''
+      }${precisaEstorno ? ` — Devolução pendente: ${formatBRL(valorPago)}` : ''}${
+        chavePixLimpa ? ` — Chave Pix: ${chavePixLimpa}` : ''
+      }]`;
+
+      const obsAtualizadas = existing.observacoesGerais
+        ? `${existing.observacoesGerais}\n${notaCancelamento}`
+        : notaCancelamento;
+
+      const atualizado = await prisma.order.update({
+        where: { id },
+        data: {
+          status: targetStatus,
+          statusPagamento: precisaEstorno ? 'ESTORNO_PENDENTE' : existing.statusPagamento,
+          valorDevolucao: precisaEstorno ? valorPago : 0,
+          canceladoEm: new Date(),
+          canceladoPor: 'LOJA',
+          motivoCancelamento: motivoLimpo || null,
+          statusAnteriorCancelamento: existing.status,
+          chavePixEstorno: chavePixLimpa || existing.chavePixEstorno || null,
+          driverLat: null,
+          driverLng: null,
+          observacoesGerais: obsAtualizadas,
+        },
+        include: ORDER_INCLUDE,
+      });
+
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
+
+      evolutionService.notifyOrderStatus(id, targetStatus).catch((err) =>
+        console.error('Erro ao disparar notificação de cancelamento Evolution:', err)
+      );
+
+      return res.json(atualizado);
+    } catch (error) {
+      console.error('Erro ao cancelar pedido:', error);
+      return res.status(500).json({ error: 'Erro ao cancelar pedido' });
+    }
+  },
+
+  async atualizarEstorno(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const chavePixLimpa =
+        req.body?.chavePixEstorno !== undefined
+          ? String(req.body.chavePixEstorno || '').trim()
+          : undefined;
+      const estornoObsLimpa =
+        req.body?.estornoObs !== undefined ? String(req.body.estornoObs || '').trim() : undefined;
+
+      const existing = await prisma.order.findUnique({ where: { id } });
+      if (!existing) {
+        return res.status(404).json({ error: 'Pedido não encontrado' });
+      }
+
+      const data: any = {};
+      if (chavePixLimpa !== undefined) data.chavePixEstorno = chavePixLimpa || null;
+      if (estornoObsLimpa !== undefined) data.estornoObs = estornoObsLimpa || null;
+
+      const atualizado = await prisma.order.update({
+        where: { id },
+        data,
+        include: ORDER_INCLUDE,
+      });
+
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
+      return res.json(atualizado);
+    } catch (error) {
+      console.error('Erro ao atualizar dados de estorno:', error);
+      return res.status(500).json({ error: 'Erro ao atualizar dados de estorno' });
+    }
+  },
+
+  async confirmarEstorno(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const chavePixLimpa =
+        req.body?.chavePixEstorno !== undefined
+          ? String(req.body.chavePixEstorno || '').trim()
+          : undefined;
+      const estornoObsLimpa = String(req.body?.estornoObs || '').trim();
+
+      const existing = await prisma.order.findUnique({ where: { id } });
+      if (!existing) {
+        return res.status(404).json({ error: 'Pedido não encontrado' });
+      }
+      if (existing.status !== 'AGUARDANDO_ESTORNO') {
+        return res.status(400).json({ error: 'Este pedido não está aguardando estorno.' });
+      }
+
+      const chaveFinal = chavePixLimpa !== undefined ? chavePixLimpa || null : existing.chavePixEstorno;
+      const obsFinal = estornoObsLimpa || existing.estornoObs || null;
+      const valorDevolvido = existing.valorDevolucao > 0 ? existing.valorDevolucao : computePaidAmount(existing);
+
+      const notaEstorno = `[Devolução/Estorno de ${formatBRL(valorDevolvido)} confirmado em ${formatNowBr()}${
+        chaveFinal ? ` — Chave Pix: ${chaveFinal}` : ''
+      }${obsFinal ? ` — Obs: ${obsFinal}` : ''}]`;
+
+      const obsAtualizadas = existing.observacoesGerais
+        ? `${existing.observacoesGerais}\n${notaEstorno}`
+        : notaEstorno;
+
+      const atualizado = await prisma.order.update({
+        where: { id },
+        data: {
+          status: 'CANCELADO',
+          statusPagamento: 'ESTORNADO',
+          valorDevolucao: valorDevolvido,
+          chavePixEstorno: chaveFinal,
+          estornoObs: obsFinal,
+          estornadoEm: new Date(),
+          observacoesGerais: obsAtualizadas,
+        },
+        include: ORDER_INCLUDE,
+      });
+
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
+
+      evolutionService.notifyRefundCompleted(id).catch((err) =>
+        console.error('Erro ao notificar cliente sobre estorno concluído:', err)
+      );
+
+      return res.json(atualizado);
+    } catch (error) {
+      console.error('Erro ao confirmar estorno:', error);
+      return res.status(500).json({ error: 'Erro ao confirmar devolução/estorno' });
     }
   },
 
@@ -406,7 +596,11 @@ export const ordersController = {
       if (!existing) {
         return res.status(404).json({ error: 'Pedido não encontrado' });
       }
-      if (existing.status === 'CANCELADO' || existing.status === 'CONCLUIDO') {
+      if (
+        existing.status === 'CANCELADO' ||
+        existing.status === 'AGUARDANDO_ESTORNO' ||
+        existing.status === 'CONCLUIDO'
+      ) {
         return res.status(400).json({ error: 'Este pedido já foi concluído ou cancelado.' });
       }
 

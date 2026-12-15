@@ -7,6 +7,7 @@ import {
   Truck,
   CheckCircle,
   XCircle,
+  RotateCcw,
 } from 'lucide-react';
 import { Order, OrderStatus } from '../types/index.ts';
 import { OrderCard } from './OrderCard.tsx';
@@ -86,6 +87,23 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
     },
   ];
 
+  const refundOrders = orders.filter((o) => o.status === 'AGUARDANDO_ESTORNO');
+  const refundCount = refundOrders.length;
+  const refundTotal = refundOrders.reduce((sum, o) => sum + (o.valorDevolucao || 0), 0);
+  const cancelledCount = orders.filter((o) => o.status === 'CANCELADO').length;
+
+  // Coluna Devolução / Estorno aparece automaticamente somente quando houver pendências
+  if (refundCount > 0) {
+    columns.push({
+      id: 'AGUARDANDO_ESTORNO',
+      title: 'Devolução / Estorno',
+      subtitle: 'Cancelados c/ valor a devolver',
+      icon: RotateCcw,
+      color: 'text-orange-700 border-orange-300',
+      badgeBg: 'bg-orange-100 text-orange-800',
+    });
+  }
+
   if (showCancelled) {
     columns.push({
       id: 'CANCELADO',
@@ -126,8 +144,6 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         return null;
     }
   };
-
-  const cancelledCount = orders.filter((o) => o.status === 'CANCELADO').length;
 
   const filteredOrders = orders.filter((order) => {
     if (!showCancelled && order.status === 'CANCELADO') return false;
@@ -178,7 +194,18 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
             <option value="PENDENTE">Sinal Pendente</option>
             <option value="SINAL_PAGO">Sinal {percentualSinal}% Pago</option>
             <option value="PAGO_INTEGRAL">100% Quitado</option>
+            <option value="ESTORNO_PENDENTE">Estorno Pendente</option>
+            <option value="ESTORNADO">Estornado</option>
           </select>
+
+          {refundCount > 0 && (
+            <span className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-extrabold bg-orange-100 border border-orange-300 text-orange-900">
+              <RotateCcw className="w-3.5 h-3.5 text-orange-700" />
+              <span>
+                Estornos ({refundCount}) • {formatCurrency(refundTotal)}
+              </span>
+            </span>
+          )}
 
           <button
             type="button"
@@ -194,16 +221,32 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
         </div>
       </div>
 
-      <div className={`grid grid-cols-1 md:grid-cols-2 ${showCancelled ? 'lg:grid-cols-6' : 'lg:grid-cols-5'} gap-4 items-start`}>
+      <div
+        className={`grid grid-cols-1 md:grid-cols-2 ${
+          columns.length >= 7
+            ? 'lg:grid-cols-3 xl:grid-cols-7'
+            : columns.length === 6
+            ? 'lg:grid-cols-6'
+            : 'lg:grid-cols-5'
+        } gap-4 items-start`}
+      >
         {columns.map((col) => {
           const colOrders = filteredOrders.filter((o) => o.status === col.id);
-          const colTotal = colOrders.reduce((sum, o) => sum + o.total, 0);
+          const isRefundCol = col.id === 'AGUARDANDO_ESTORNO';
+          const colTotal = colOrders.reduce(
+            (sum, o) => sum + (isRefundCol ? o.valorDevolucao || 0 : o.total),
+            0
+          );
           const Icon = col.icon;
 
           return (
             <div
               key={col.id}
-              className="bg-stone-100/60 rounded-3xl p-3 border border-stone-200/80 min-h-[580px] flex flex-col"
+              className={`rounded-3xl p-3 border min-h-[580px] flex flex-col ${
+                isRefundCol
+                  ? 'bg-orange-50/70 border-orange-300/90 ring-1 ring-orange-300/40'
+                  : 'bg-stone-100/60 border-stone-200/80'
+              }`}
             >
               <div className="p-2 mb-2">
                 <div className="flex items-center justify-between">
@@ -217,8 +260,13 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
                 </div>
                 <p className="text-[11px] text-stone-400 mt-0.5 leading-tight">{col.subtitle}</p>
                 {colOrders.length > 0 && (
-                  <p className="text-[11px] font-semibold text-chocolate-700 mt-1">
-                    Total: {formatCurrency(colTotal)}
+                  <p
+                    className={`text-[11px] font-semibold mt-1 ${
+                      isRefundCol ? 'text-orange-800' : 'text-chocolate-700'
+                    }`}
+                  >
+                    {isRefundCol ? 'A Devolver: ' : 'Total: '}
+                    {formatCurrency(colTotal)}
                   </p>
                 )}
               </div>

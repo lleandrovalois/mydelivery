@@ -55,9 +55,15 @@ export type OrderStatus =
   | 'EM_PRODUCAO'
   | 'PRONTO_ENTREGA'
   | 'CONCLUIDO'
+  | 'AGUARDANDO_ESTORNO'
   | 'CANCELADO';
 
-export type PaymentStatus = 'PENDENTE' | 'SINAL_PAGO' | 'PAGO_INTEGRAL';
+export type PaymentStatus =
+  | 'PENDENTE'
+  | 'SINAL_PAGO'
+  | 'PAGO_INTEGRAL'
+  | 'ESTORNO_PENDENTE'
+  | 'ESTORNADO';
 
 export interface Courier {
   id: string;
@@ -121,6 +127,10 @@ export interface PublicTrackingInfo {
   valorSinal: number;
   formaPagamento: 'PIX' | 'CARTAO' | 'DINHEIRO';
   statusPagamento: PaymentStatus;
+  valorDevolucao?: number;
+  temChavePixEstorno?: boolean;
+  estornadoEm?: string | null;
+  canceladoEm?: string | null;
   clientePrimeiroNome: string;
   entregadorPrimeiroNome?: string | null;
   localizacaoEntregador?: {
@@ -171,6 +181,14 @@ export interface Order {
   ocorrenciaObs?: string | null;
   ocorrenciaEm?: string | null;
   ocorrenciaResolvida?: boolean;
+  canceladoEm?: string | null;
+  motivoCancelamento?: string | null;
+  canceladoPor?: string | null;
+  statusAnteriorCancelamento?: string | null;
+  valorDevolucao?: number;
+  chavePixEstorno?: string | null;
+  estornadoEm?: string | null;
+  estornoObs?: string | null;
   itens: OrderItem[];
   createdAt: string;
   updatedAt: string;
@@ -231,6 +249,9 @@ export interface DashboardStats {
     pedidosHoje: number;
     pendentesSinal: number;
     emProducao: number;
+    aguardandoEstorno?: number;
+    valorAguardandoEstorno?: number;
+    totalEstornado?: number;
     ticketMedio: number;
     totalPedidos: number;
   };

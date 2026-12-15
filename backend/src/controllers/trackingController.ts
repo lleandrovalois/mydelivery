@@ -64,6 +64,10 @@ export async function buildTrackingPayload(token: string) {
     valorSinal: order.valorSinal,
     formaPagamento: order.formaPagamento,
     statusPagamento: order.statusPagamento,
+    valorDevolucao: order.valorDevolucao || 0,
+    temChavePixEstorno: Boolean(order.chavePixEstorno),
+    estornadoEm: order.estornadoEm,
+    canceladoEm: order.canceladoEm,
     clientePrimeiroNome: firstName,
     entregadorPrimeiroNome: driverFirstName,
     localizacaoEntregador: showLiveLocation

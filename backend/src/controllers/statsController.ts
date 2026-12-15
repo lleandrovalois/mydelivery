@@ -35,9 +35,12 @@ export const statsController = {
         orderBy: { dataHoraEntrega: 'asc' },
       });
 
-      // Pedidos válidos para faturamento: exclui CANCELADO e exclui NOVO_ORCAMENTO sem pagamento
+      // Pedidos válidos para faturamento: exclui CANCELADO, AGUARDANDO_ESTORNO e NOVO_ORCAMENTO sem pagamento
       const pedidosConfirmadosOuPagos = todosPedidos.filter(
-        (p) => p.status !== 'CANCELADO' && (p.status !== 'NOVO_ORCAMENTO' || p.statusPagamento !== 'PENDENTE')
+        (p) =>
+          p.status !== 'CANCELADO' &&
+          p.status !== 'AGUARDANDO_ESTORNO' &&
+          (p.status !== 'NOVO_ORCAMENTO' || p.statusPagamento !== 'PENDENTE')
       );
 
       const orcamentosAbertos = todosPedidos.filter(
@@ -73,10 +76,24 @@ export const statsController = {
       valorAReceber = Math.round(valorAReceber * 100) / 100;
 
       const pendentesSinal = todosPedidos.filter(
-        (p) => p.status !== 'CANCELADO' && (p.status === 'NOVO_ORCAMENTO' || p.statusPagamento === 'PENDENTE')
+        (p) =>
+          p.status !== 'CANCELADO' &&
+          p.status !== 'AGUARDANDO_ESTORNO' &&
+          (p.status === 'NOVO_ORCAMENTO' || p.statusPagamento === 'PENDENTE')
       ).length;
 
       const emProducao = todosPedidos.filter((p) => p.status === 'EM_PRODUCAO').length;
+      const pedidosAguardandoEstorno = todosPedidos.filter((p) => p.status === 'AGUARDANDO_ESTORNO');
+      const aguardandoEstorno = pedidosAguardandoEstorno.length;
+      const valorAguardandoEstorno = Math.round(
+        pedidosAguardandoEstorno.reduce((acc, p) => acc + (p.valorDevolucao || 0), 0) * 100
+      ) / 100;
+      const totalEstornado = Math.round(
+        todosPedidos
+          .filter((p) => p.statusPagamento === 'ESTORNADO')
+          .reduce((acc, p) => acc + (p.valorDevolucao || 0), 0) * 100
+      ) / 100;
+
       const ticketMedio =
         pedidosConfirmadosOuPagos.length > 0
           ? Math.round((faturamentoTotal / pedidosConfirmadosOuPagos.length) * 100) / 100
@@ -88,6 +105,7 @@ export const statsController = {
         EM_PRODUCAO: emProducao,
         PRONTO_ENTREGA: todosPedidos.filter((p) => p.status === 'PRONTO_ENTREGA').length,
         CONCLUIDO: todosPedidos.filter((p) => p.status === 'CONCLUIDO').length,
+        AGUARDANDO_ESTORNO: aguardandoEstorno,
         CANCELADO: todosPedidos.filter((p) => p.status === 'CANCELADO').length,
       };
 
@@ -97,7 +115,7 @@ export const statsController = {
       };
 
       const proximasEntregas = todosPedidos
-        .filter((p) => p.status !== 'CONCLUIDO' && p.status !== 'CANCELADO')
+        .filter((p) => p.status !== 'CONCLUIDO' && p.status !== 'CANCELADO' && p.status !== 'AGUARDANDO_ESTORNO')
         .map((p) => {
           const dataEntrega = new Date(p.dataHoraEntrega);
           return {
@@ -118,6 +136,9 @@ export const statsController = {
           pedidosHoje: pedidosHoje.length,
           pendentesSinal,
           emProducao,
+          aguardandoEstorno,
+          valorAguardandoEstorno,
+          totalEstornado,
           ticketMedio,
           totalPedidos: todosPedidos.length,
         },

@@ -155,6 +155,7 @@ export const evolutionService = {
       }
 
       const nomeLoja = settings.nomeLoja || 'nossa loja';
+      const valorDevFmt = formatBRL(order.valorDevolucao || 0);
       const statusMap: Record<string, string> = {
         CONFIRMADO: '🎉 *Pedido Confirmado!* Seu pedido já foi agendado com sucesso na nossa fila de produção.',
         EM_PRODUCAO: '👩‍🍳 *Em Produção!* Nossa equipe já começou a preparar o seu pedido com todo carinho.',
@@ -163,6 +164,11 @@ export const evolutionService = {
             ? '🛵 *Saiu para Entrega!* Seu pedido está a caminho do endereço informado!'
             : '🎁 *Pronto para Retirada!* Seu pedido já está embalado e pronto te esperando no balcão!',
         CONCLUIDO: `✨ *Pedido Concluído!* Muito obrigado por escolher a *${nomeLoja}*. Bom apetite!`,
+        AGUARDANDO_ESTORNO:
+          `🔄 *Pedido Cancelado — Devolução em Andamento.* Seu pedido foi cancelado e entrou na nossa fila de devolução do valor pago (*${valorDevFmt}*).` +
+          (order.chavePixEstorno
+            ? ` Chave Pix registrada: *${order.chavePixEstorno}*.`
+            : ' Por favor, nos envie sua *chave Pix* por aqui para agilizar o estorno!'),
         CANCELADO: '❌ *Pedido Cancelado.* Seu pedido foi cancelado no nosso sistema. Se precisar refazer ou tirar alguma dúvida, estamos por aqui!',
       };
 
@@ -170,7 +176,7 @@ export const evolutionService = {
       if (!mensagemStatus) return { sent: false, reason: 'status_not_notifiable' };
 
       const trackingUrl =
-        novoStatus !== 'CONCLUIDO' && novoStatus !== 'CANCELADO'
+        novoStatus !== 'CONCLUIDO' && novoStatus !== 'CANCELADO' && novoStatus !== 'AGUARDANDO_ESTORNO'
           ? buildTrackingUrl(order.trackingToken)
           : null;
 
@@ -324,6 +330,63 @@ export const evolutionService = {
       return { sent: true };
     } catch (error: any) {
       console.error('[Evolution API] Falha ao enviar mensagem direta:', error?.message || error);
+      return { sent: false, reason: 'network_error' };
+    }
+  },
+
+  async notifyRefundCompleted(orderId: string): Promise<{ sent: boolean; reason?: string }> {
+    try {
+      const dedupKey = `refund:${orderId}`;
+      const now = Date.now();
+      const lastSentAt = recentNotifications.get(dedupKey);
+      if (lastSentAt && now - lastSentAt < DEDUP_WINDOW_MS) {
+        return { sent: false, reason: 'duplicate_suppressed' };
+      }
+
+      const settings = await prisma.storeSettings.findUnique({ where: { id: 'default' } });
+      if (!settings || !settings.notificarWhatsAppStatus) {
+        return { sent: false, reason: 'notifications_disabled' };
+      }
+
+      const evoUrl = (process.env.EVOLUTION_API_URL || settings.evolutionApiUrl || '').trim();
+      const evoKey = (process.env.EVOLUTION_API_KEY || settings.evolutionApiKey || '').trim();
+      const instance = (settings.evolutionInstance || '').trim();
+      if (!evoUrl || !evoKey || !instance) {
+        return { sent: false, reason: 'evolution_not_configured' };
+      }
+
+      const order = await prisma.order.findUnique({
+        where: { id: orderId },
+        include: { cliente: true },
+      });
+      if (!order || !order.cliente.telefone) {
+        return { sent: false, reason: 'missing_phone' };
+      }
+
+      const nomeLoja = settings.nomeLoja || 'nossa loja';
+      const valorFmt = formatBRL(order.valorDevolucao || 0);
+      const mensagem =
+        `Olá, *${order.cliente.nome}*!\n\n` +
+        `✅ *Devolução / Estorno Realizado!*\n` +
+        `Confirmamos a devolução do valor de *${valorFmt}* referente ao pedido cancelado *${order.numero}* (*${nomeLoja}*).\n` +
+        (order.chavePixEstorno ? `\n🔑 *Chave Pix utilizada:* ${order.chavePixEstorno}` : '') +
+        (order.estornoObs ? `\n📝 *Referência:* ${order.estornoObs}` : '') +
+        `\n\nQualquer dúvida estamos sempre à disposição!`;
+
+      const phone = formatWhatsAppPhone(order.cliente.telefone);
+      recentNotifications.set(dedupKey, now);
+      pruneDedupMap(now);
+
+      const result = await sendTextMessage(evoUrl, evoKey, instance, phone, mensagem);
+      if (!result.ok) {
+        recentNotifications.delete(dedupKey);
+        return { sent: false, reason: `http_${result.status}` };
+      }
+
+      console.log(`[Evolution API] Confirmação de estorno enviada para ${phone} (pedido ${order.numero})`);
+      return { sent: true };
+    } catch (error: any) {
+      console.error('[Evolution API] Falha ao enviar notificação de estorno:', error?.message || error);
       return { sent: false, reason: 'network_error' };
     }
   },

@@ -60,6 +60,31 @@ export function computeDeposit(total: number, percentualSinal?: number | null): 
   return Math.round(total * (pct / 100) * 100) / 100;
 }
 
+export function computePaidAmount(order: {
+  total: number;
+  valorSinal: number;
+  statusPagamento: string;
+}): number {
+  if (order.statusPagamento === 'PAGO_INTEGRAL') {
+    return Math.max(0, Math.round(Number(order.total || 0) * 100) / 100);
+  }
+  if (order.statusPagamento === 'SINAL_PAGO') {
+    return Math.max(0, Math.round(Number(order.valorSinal || 0) * 100) / 100);
+  }
+  return 0;
+}
+
+export function formatNowBr(): string {
+  return new Intl.DateTimeFormat('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date());
+}
+
 export function escapeHtml(str: string): string {
   return String(str || '')
     .replace(/&/g, '&amp;')

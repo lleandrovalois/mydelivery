@@ -129,7 +129,7 @@ export const deliveryController = {
       if (!order) {
         return res.status(404).json({ error: 'Link de entrega não encontrado.' });
       }
-      if (order.status === 'CANCELADO') {
+      if (order.status === 'CANCELADO' || order.status === 'AGUARDANDO_ESTORNO') {
         return res.status(400).json({ error: 'Este pedido foi cancelado.' });
       }
       if (order.status === 'CONCLUIDO') {
@@ -209,7 +209,7 @@ export const deliveryController = {
       if (!order) {
         return res.status(404).json({ error: 'Link de entrega não encontrado.' });
       }
-      if (order.status === 'CANCELADO' || order.status === 'CONCLUIDO') {
+      if (order.status === 'CANCELADO' || order.status === 'AGUARDANDO_ESTORNO' || order.status === 'CONCLUIDO') {
         return res.status(400).json({ error: 'Este pedido já foi finalizado e não aceita novas ocorrências.' });
       }
       if (order.deliveryTokenExp && new Date(order.deliveryTokenExp) < new Date()) {

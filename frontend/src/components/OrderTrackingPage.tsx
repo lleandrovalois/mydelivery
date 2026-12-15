@@ -15,6 +15,7 @@ import {
   Check,
   Navigation,
   RefreshCw,
+  RotateCcw,
 } from 'lucide-react';
 import { OrderStatus, PublicTrackingInfo } from '../types/index.ts';
 import { api, buildWhatsAppUrl, formatCurrency, formatDateTime } from '../services/api.ts';
@@ -29,6 +30,7 @@ const STEP_INDEX: Record<OrderStatus, number> = {
   EM_PRODUCAO: 2,
   PRONTO_ENTREGA: 3,
   CONCLUIDO: 4,
+  AGUARDANDO_ESTORNO: -2,
   CANCELADO: -1,
 };
 
@@ -190,14 +192,35 @@ export const OrderTrackingPage: React.FC<OrderTrackingPageProps> = ({ token }) =
       </header>
 
       <main className="max-w-lg mx-auto px-4 -mt-3 space-y-4">
-        {/* Cancelado */}
-        {info.status === 'CANCELADO' ? (
+        {/* Cancelado / Aguardando Devolução */}
+        {info.status === 'AGUARDANDO_ESTORNO' ? (
+          <div className="bg-white rounded-3xl p-6 border-2 border-orange-300 shadow-sm text-center space-y-2">
+            <RotateCcw className="w-12 h-12 text-orange-500 mx-auto" />
+            <h2 className="text-lg font-extrabold text-orange-900">Cancelado — Devolução em Andamento</h2>
+            <p className="text-xs text-stone-600">
+              Seu pedido foi cancelado e está na nossa fila para devolução do valor pago de{' '}
+              <strong className="text-orange-800">{formatCurrency(info.valorDevolucao || 0)}</strong>.
+            </p>
+            <p className="text-[11px] font-semibold text-orange-700">
+              {info.temChavePixEstorno
+                ? 'Sua chave Pix já foi registrada. Você receberá uma mensagem assim que o estorno for concluído!'
+                : 'Se ainda não enviou sua chave Pix, fale conosco no WhatsApp abaixo para agilizar a devolução.'}
+            </p>
+          </div>
+        ) : info.status === 'CANCELADO' ? (
           <div className="bg-white rounded-3xl p-6 border-2 border-rose-300 shadow-sm text-center space-y-2">
             <XCircle className="w-12 h-12 text-rose-500 mx-auto" />
             <h2 className="text-lg font-extrabold text-rose-900">Pedido Cancelado</h2>
-            <p className="text-xs text-stone-600">
-              Este pedido foi cancelado. Se precisar refazer ou tirar alguma dúvida, fale com a loja abaixo.
-            </p>
+            {info.statusPagamento === 'ESTORNADO' ? (
+              <p className="text-xs text-teal-800 font-semibold bg-teal-50 border border-teal-200 rounded-xl p-2.5">
+                Devolução de {formatCurrency(info.valorDevolucao || 0)} concluída
+                {info.estornadoEm ? ` em ${formatDateTime(info.estornadoEm)}` : ''}.
+              </p>
+            ) : (
+              <p className="text-xs text-stone-600">
+                Este pedido foi cancelado. Se precisar refazer ou tirar alguma dúvida, fale com a loja abaixo.
+              </p>
+            )}
           </div>
         ) : (
           /* Linha do Tempo (Stepper) */
@@ -316,6 +339,10 @@ export const OrderTrackingPage: React.FC<OrderTrackingPageProps> = ({ token }) =
                   ? 'bg-emerald-100 text-emerald-800'
                   : info.statusPagamento === 'SINAL_PAGO'
                   ? 'bg-blue-100 text-blue-800'
+                  : info.statusPagamento === 'ESTORNO_PENDENTE'
+                  ? 'bg-orange-100 text-orange-800'
+                  : info.statusPagamento === 'ESTORNADO'
+                  ? 'bg-teal-100 text-teal-800'
                   : 'bg-amber-100 text-amber-800'
               }`}
             >
@@ -323,6 +350,10 @@ export const OrderTrackingPage: React.FC<OrderTrackingPageProps> = ({ token }) =
                 ? '100% Quitado'
                 : info.statusPagamento === 'SINAL_PAGO'
                 ? `Sinal ${info.loja.percentualSinal}% Confirmado`
+                : info.statusPagamento === 'ESTORNO_PENDENTE'
+                ? 'Devolução Pendente'
+                : info.statusPagamento === 'ESTORNADO'
+                ? 'Valor Estornado'
                 : 'Aguardando Sinal'}
             </span>
           </div>
@@ -346,7 +377,10 @@ export const OrderTrackingPage: React.FC<OrderTrackingPageProps> = ({ token }) =
             )}
           </div>
 
-          {info.statusPagamento === 'PENDENTE' && info.loja.chavePix && info.status !== 'CANCELADO' && (
+          {info.statusPagamento === 'PENDENTE' &&
+            info.loja.chavePix &&
+            info.status !== 'CANCELADO' &&
+            info.status !== 'AGUARDANDO_ESTORNO' && (
             <div className="bg-amber-50 border border-amber-200 p-3 rounded-2xl flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <span className="text-[10px] font-bold uppercase text-amber-800 block">Chave Pix da Loja</span>

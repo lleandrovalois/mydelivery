@@ -141,6 +141,48 @@ export const api = {
     return res.json();
   },
 
+  async cancelOrder(
+    id: string,
+    payload: { motivo?: string; chavePixEstorno?: string }
+  ): Promise<Order> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}/cancelar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao cancelar pedido');
+    return data;
+  },
+
+  async updateOrderRefund(
+    id: string,
+    payload: { chavePixEstorno?: string; estornoObs?: string }
+  ): Promise<Order> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}/estorno`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao salvar dados de devolução');
+    return data;
+  },
+
+  async confirmOrderRefund(
+    id: string,
+    payload?: { chavePixEstorno?: string; estornoObs?: string }
+  ): Promise<Order> {
+    const res = await apiFetch(`${API_BASE}/pedidos/${id}/estorno/confirmar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Falha ao confirmar devolução');
+    return data;
+  },
+
   async deleteOrder(id: string): Promise<void> {
     const res = await apiFetch(`${API_BASE}/pedidos/${id}`, { method: 'DELETE' });
     if (!res.ok) throw new Error('Falha ao excluir pedido');

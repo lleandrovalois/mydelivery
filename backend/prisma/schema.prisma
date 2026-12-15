@@ -87,6 +87,14 @@ model Order {
   ocorrenciaObs       String?
   ocorrenciaEm        DateTime?
   ocorrenciaResolvida Boolean     @default(false)
+  canceladoEm                DateTime?
+  motivoCancelamento         String?
+  canceladoPor               String?
+  statusAnteriorCancelamento String?
+  valorDevolucao             Float       @default(0)
+  chavePixEstorno            String?
+  estornadoEm                DateTime?
+  estornoObs                 String?
   createdAt           DateTime    @default(now())
   updatedAt           DateTime    @updatedAt
   itens               OrderItem[]

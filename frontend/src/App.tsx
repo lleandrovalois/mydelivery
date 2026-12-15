@@ -73,7 +73,22 @@ function AdminApp() {
     resumo?: string | null;
     legenda?: string | null;
   } | null>(null);
-  const [cancelledToast, setCancelledToast] = useState<{ numero: string; clienteNome: string; motivo?: string | null } | null>(null);
+  const [cancelledToast, setCancelledToast] = useState<{
+    id?: string;
+    numero: string;
+    clienteNome: string;
+    motivo?: string | null;
+    precisaEstorno?: boolean;
+    valorDevolucao?: number;
+  } | null>(null);
+  const [humanCancelToast, setHumanCancelToast] = useState<{
+    id: string;
+    numero: string;
+    status: string;
+    clienteNome: string;
+    telefone: string;
+    motivo?: string | null;
+  } | null>(null);
   const [incidentToast, setIncidentToast] = useState<{
     id: string;
     numero: string;
@@ -218,7 +233,17 @@ function AdminApp() {
             const info = JSON.parse(e.data);
             audioAlert.playNewOrderChime();
             setCancelledToast(info);
-            setTimeout(() => setCancelledToast(null), 12000);
+            setTimeout(() => setCancelledToast(null), info?.precisaEstorno ? 20000 : 12000);
+          } catch (err) {
+            console.error(err);
+          }
+        });
+
+        eventSource.addEventListener('ORDER_CANCEL_HUMAN_REQUIRED', (e) => {
+          try {
+            const info = JSON.parse(e.data);
+            audioAlert.playNewOrderChime();
+            setHumanCancelToast(info);
           } catch (err) {
             console.error(err);
           }
@@ -641,25 +666,109 @@ function AdminApp() {
 
       {cancelledToast && (
         <div className="fixed top-20 right-6 z-50 no-print">
-          <div className="bg-rose-900 text-white p-4 rounded-2xl shadow-2xl border-2 border-rose-400 max-w-sm flex items-start space-x-3">
-            <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+          <div
+            className={`text-white p-4 rounded-2xl shadow-2xl border-2 max-w-sm flex items-start space-x-3 ${
+              cancelledToast.precisaEstorno
+                ? 'bg-orange-900 border-orange-400'
+                : 'bg-rose-900 border-rose-400'
+            }`}
+          >
+            <div
+              className={`w-10 h-10 rounded-xl text-white flex items-center justify-center shrink-0 ${
+                cancelledToast.precisaEstorno ? 'bg-orange-600' : 'bg-rose-600'
+              }`}
+            >
               <XCircle className="w-5 h-5" />
             </div>
             <div className="flex-1">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-rose-200">
-                  Pedido Cancelado pelo Cliente
+                <span
+                  className={`text-[11px] font-bold uppercase tracking-wider ${
+                    cancelledToast.precisaEstorno ? 'text-orange-200' : 'text-rose-200'
+                  }`}
+                >
+                  {cancelledToast.precisaEstorno
+                    ? 'Cancelado — Requer Devolução!'
+                    : 'Pedido Cancelado pelo Cliente'}
                 </span>
-                <button onClick={() => setCancelledToast(null)} className="text-rose-300 hover:text-white">
+                <button onClick={() => setCancelledToast(null)} className="text-white/70 hover:text-white">
                   <X className="w-4 h-4" />
                 </button>
               </div>
               <p className="font-bold text-sm mt-0.5">
                 {cancelledToast.numero} - {cancelledToast.clienteNome}
               </p>
-              <p className="text-xs text-rose-100 mt-0.5">
+              <p className="text-xs text-white/90 mt-0.5">
                 Cancelado via WhatsApp Bot{cancelledToast.motivo ? ` (${cancelledToast.motivo})` : ''}.
               </p>
+              {cancelledToast.precisaEstorno && (
+                <p className="text-xs font-extrabold text-orange-200 mt-1">
+                  Devolver: {formatCurrency(cancelledToast.valorDevolucao || 0)} (enviado à fila de Devolução).
+                </p>
+              )}
+              {cancelledToast.id && (
+                <button
+                  onClick={() => {
+                    const found = orders.find((o) => o.id === cancelledToast.id);
+                    if (found) setSelectedOrder(found);
+                    setCancelledToast(null);
+                  }}
+                  className="mt-2 px-2.5 py-1 bg-white text-stone-900 text-[11px] font-extrabold rounded-lg hover:bg-stone-100"
+                >
+                  Abrir Pedido
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {humanCancelToast && (
+        <div className="fixed top-44 right-6 z-50 no-print">
+          <div className="bg-amber-950 text-white p-4 rounded-2xl shadow-2xl border-2 border-amber-400 max-w-sm flex items-start space-x-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-600 text-white flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-amber-200">
+                  Cancelamento em Produção — Ação Humana!
+                </span>
+                <button onClick={() => setHumanCancelToast(null)} className="text-amber-300 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="font-extrabold text-sm mt-0.5">
+                {humanCancelToast.numero} - {humanCancelToast.clienteNome}
+              </p>
+              <p className="text-xs text-amber-100 mt-0.5">
+                Cliente pediu cancelamento de pedido já em{' '}
+                <strong>{humanCancelToast.status === 'EM_PRODUCAO' ? 'Produção' : 'Entrega'}</strong>.
+                {humanCancelToast.motivo ? ` Motivo: ${humanCancelToast.motivo}.` : ''} Bot pausado por 30 min.
+              </p>
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <button
+                  onClick={() => {
+                    const found = orders.find((o) => o.id === humanCancelToast.id);
+                    if (found) setSelectedOrder(found);
+                    setHumanCancelToast(null);
+                  }}
+                  className="px-2.5 py-1 bg-white text-amber-950 text-[11px] font-extrabold rounded-lg hover:bg-amber-50"
+                >
+                  Abrir Pedido
+                </button>
+                <a
+                  href={buildWhatsAppUrl(
+                    humanCancelToast.telefone,
+                    `Olá, ${humanCancelToast.clienteNome}! Aqui é a equipe da *${nomeLoja}* sobre a solicitação de cancelamento do pedido *${humanCancelToast.numero}*.`
+                  )}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1 bg-emerald-600 text-white text-[11px] font-bold rounded-lg hover:bg-emerald-700"
+                >
+                  Falar no WhatsApp
+                </a>
+              </div>
             </div>
           </div>
         </div>

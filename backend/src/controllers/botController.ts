@@ -8,8 +8,10 @@ import {
   buildExactPhoneVariants,
   cleanAddressText,
   computeDeposit,
+  computePaidAmount,
   createOrderWithUniqueNumber,
   extractOrderNumberInt,
+  formatBRL,
   getClientRecentAddresses,
   isValidDeliveryAddress,
   normalizeText,
@@ -193,13 +195,20 @@ export const botController = {
         dataHoraEntrega: o.dataHoraEntrega,
         total: o.total,
         valorSinal: o.valorSinal,
+        valorDevolucao: o.valorDevolucao || 0,
+        chavePixEstorno: o.chavePixEstorno || null,
+        estornadoEm: o.estornadoEm || null,
         linkAcompanhamento: buildTrackingUrl(o.trackingToken),
         createdAt: o.createdAt,
         itens: o.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`),
       }));
 
       const pedidosAtivos = ultimosPedidos.filter(
-        (o) => o.status !== 'CONCLUIDO' && o.status !== 'CANCELADO'
+        (o) => o.status !== 'CONCLUIDO' && o.status !== 'CANCELADO' && o.status !== 'AGUARDANDO_ESTORNO'
+      );
+
+      const pedidosAguardandoEstorno = ultimosPedidos.filter(
+        (o) => o.status === 'AGUARDANDO_ESTORNO'
       );
 
       return res.json({
@@ -218,6 +227,7 @@ export const botController = {
           totalPedidos: client._count?.orders ?? client.orders.length,
           ultimosPedidos,
           pedidosAtivos,
+          pedidosAguardandoEstorno,
         },
       });
     } catch (error) {
@@ -608,8 +618,9 @@ export const botController = {
       });
 
       const pedidosAtivos = clientOrders.filter(
-        (o) => o.status !== 'CONCLUIDO' && o.status !== 'CANCELADO'
+        (o) => o.status !== 'CONCLUIDO' && o.status !== 'CANCELADO' && o.status !== 'AGUARDANDO_ESTORNO'
       );
+      const chavePixLimpa = String(req.body?.chavePixEstorno || req.body?.chavePix || '').trim();
 
       let targetOrder = null as (typeof clientOrders)[number] | null;
       const requestedNumInt = extractOrderNumberInt(numeroRaw);
@@ -639,13 +650,16 @@ export const botController = {
           });
         }
       } else {
-        if (pedidosAtivos.length === 0) {
+        // Se informou chave Pix e já existe pedido aguardando estorno, associa a chave diretamente
+        const pendenteEstorno = clientOrders.find((o) => o.status === 'AGUARDANDO_ESTORNO');
+        if (pedidosAtivos.length === 0 && pendenteEstorno && chavePixLimpa) {
+          targetOrder = pendenteEstorno;
+        } else if (pedidosAtivos.length === 0) {
           return res.status(404).json({
             success: false,
             error: 'Não há nenhum pedido ativo para cancelar neste telefone.',
           });
-        }
-        if (pedidosAtivos.length > 1) {
+        } else if (pedidosAtivos.length > 1) {
           return res.status(409).json({
             success: false,
             precisaConfirmarNumero: true,
@@ -657,8 +671,9 @@ export const botController = {
               itens: o.itens.map((it) => `${it.quantidade}x ${it.nomeProduto}`),
             })),
           });
+        } else {
+          targetOrder = pedidosAtivos[0];
         }
-        targetOrder = pedidosAtivos[0];
       }
 
       if (targetOrder.status === 'CANCELADO') {
@@ -675,6 +690,56 @@ export const botController = {
         });
       }
 
+      if (targetOrder.status === 'AGUARDANDO_ESTORNO') {
+        if (chavePixLimpa) {
+          const atualizado = await prisma.order.update({
+            where: { id: targetOrder.id },
+            data: { chavePixEstorno: chavePixLimpa },
+            include: {
+              cliente: {
+                include: {
+                  enderecos: { orderBy: { lastUsedAt: 'desc' }, take: 5 },
+                },
+              },
+              entregador: true,
+              itens: { include: { produto: true } },
+            },
+          });
+          sseService.broadcast('ORDER_UPDATED', atualizado);
+          emitTrackingUpdate(atualizado.trackingToken);
+          return res.json({
+            success: true,
+            precisaEstorno: true,
+            chavePixRegistrada: true,
+            valorDevolucao: atualizado.valorDevolucao,
+            mensagem: `Chave Pix (${chavePixLimpa}) registrada para o estorno de ${formatBRL(
+              atualizado.valorDevolucao
+            )} do pedido ${atualizado.numero}. Nossa equipe fará a devolução em breve!`,
+            pedido: {
+              id: atualizado.id,
+              numero: atualizado.numero,
+              status: atualizado.status,
+              valorDevolucao: atualizado.valorDevolucao,
+              chavePixEstorno: atualizado.chavePixEstorno,
+            },
+          });
+        }
+        return res.json({
+          success: true,
+          jaAguardandoEstorno: true,
+          precisaEstorno: true,
+          valorDevolucao: targetOrder.valorDevolucao,
+          chavePixRegistrada: Boolean(targetOrder.chavePixEstorno),
+          mensagem: `O pedido ${targetOrder.numero} já está cancelado e na fila de devolução do valor de ${formatBRL(
+            targetOrder.valorDevolucao
+          )}.${
+            targetOrder.chavePixEstorno
+              ? ` Chave Pix registrada: ${targetOrder.chavePixEstorno}.`
+              : ' Informe sua chave Pix para agilizarmos a devolução!'
+          }`,
+        });
+      }
+
       if (targetOrder.status === 'CONCLUIDO') {
         return res.status(400).json({
           success: false,
@@ -682,16 +747,48 @@ export const botController = {
         });
       }
 
-      if (targetOrder.status === 'PRONTO_ENTREGA') {
+      if (targetOrder.status === 'EM_PRODUCAO' || targetOrder.status === 'PRONTO_ENTREGA') {
+        const motivoLimpoHandoff = String(motivoRaw || '').trim();
+        const pauseUntil = new Date(Date.now() + 30 * 60 * 1000);
+        await prisma.client.update({
+          where: { id: client.id },
+          data: { botPausedUntil: pauseUntil },
+        });
+
+        sseService.broadcast('ORDER_CANCEL_HUMAN_REQUIRED', {
+          id: targetOrder.id,
+          numero: targetOrder.numero,
+          status: targetOrder.status,
+          clienteNome: client.nome,
+          telefone: client.telefone,
+          total: targetOrder.total,
+          statusPagamento: targetOrder.statusPagamento,
+          motivo: motivoLimpoHandoff || null,
+          timestamp: new Date().toISOString(),
+        });
+
+        const etapaLabel =
+          targetOrder.status === 'EM_PRODUCAO'
+            ? 'já está em produção na cozinha'
+            : 'já está pronto ou saiu para entrega';
+
         return res.status(400).json({
           success: false,
-          error: `O pedido ${targetOrder.numero} já está pronto ou saiu para entrega e não pode ser cancelado automaticamente. Por favor, fale diretamente com nossa equipe.`,
+          requerAtendimentoHumano: true,
+          botPausadoMinutos: 30,
+          error: `O pedido ${targetOrder.numero} ${etapaLabel} e não pode ser cancelado automaticamente. Já transferimos seu atendimento e avisamos nossa equipe humana, que vai falar diretamente com você por aqui!`,
         });
       }
+
+      const valorPago = computePaidAmount(targetOrder);
+      const precisaEstorno = valorPago > 0;
+      const targetStatus = precisaEstorno ? 'AGUARDANDO_ESTORNO' : 'CANCELADO';
 
       const motivoLimpo = String(motivoRaw || '').trim();
       const notaCancelamento = `[Cancelado pelo cliente via WhatsApp Bot em ${formatNowBr()}${
         motivoLimpo ? ` — Motivo: ${motivoLimpo}` : ''
+      }${precisaEstorno ? ` — Devolução pendente: ${formatBRL(valorPago)}` : ''}${
+        chavePixLimpa ? ` — Chave Pix: ${chavePixLimpa}` : ''
       }]`;
       const obsAtualizadas = targetOrder.observacoesGerais
         ? `${targetOrder.observacoesGerais}\n${notaCancelamento}`
@@ -700,7 +797,16 @@ export const botController = {
       const pedidoCancelado = await prisma.order.update({
         where: { id: targetOrder.id },
         data: {
-          status: 'CANCELADO',
+          status: targetStatus,
+          statusPagamento: precisaEstorno ? 'ESTORNO_PENDENTE' : targetOrder.statusPagamento,
+          valorDevolucao: precisaEstorno ? valorPago : 0,
+          canceladoEm: new Date(),
+          canceladoPor: 'CLIENTE_BOT',
+          motivoCancelamento: motivoLimpo || null,
+          statusAnteriorCancelamento: targetOrder.status,
+          chavePixEstorno: chavePixLimpa || null,
+          driverLat: null,
+          driverLng: null,
           observacoesGerais: obsAtualizadas,
         },
         include: {
@@ -712,6 +818,7 @@ export const botController = {
               },
             },
           },
+          entregador: true,
           itens: {
             include: { produto: true },
           },
@@ -726,21 +833,39 @@ export const botController = {
         clienteNome: pedidoCancelado.cliente.nome,
         telefone: pedidoCancelado.cliente.telefone,
         motivo: motivoLimpo || null,
+        precisaEstorno,
+        valorDevolucao: pedidoCancelado.valorDevolucao,
+        chavePixEstorno: pedidoCancelado.chavePixEstorno,
         timestamp: new Date().toISOString(),
       });
 
       console.log(
-        `[Bot API] Pedido ${pedidoCancelado.numero} cancelado pelo cliente ${pedidoCancelado.cliente.nome} (${pedidoCancelado.cliente.telefone})`
+        `[Bot API] Pedido ${pedidoCancelado.numero} cancelado pelo cliente ${pedidoCancelado.cliente.nome} (${pedidoCancelado.cliente.telefone}) -> ${targetStatus}${
+          precisaEstorno ? ` (estorno ${formatBRL(valorPago)})` : ''
+        }`
       );
 
       return res.json({
         success: true,
-        mensagem: `Pedido ${pedidoCancelado.numero} cancelado com sucesso no sistema.`,
+        precisaEstorno,
+        valorDevolucao: pedidoCancelado.valorDevolucao,
+        chavePixRegistrada: Boolean(pedidoCancelado.chavePixEstorno),
+        mensagem: precisaEstorno
+          ? `Pedido ${pedidoCancelado.numero} cancelado com sucesso! Como já houve pagamento de ${formatBRL(
+              valorPago
+            )}, o pedido entrou na fila de devolução.${
+              chavePixLimpa
+                ? ` Sua chave Pix (${chavePixLimpa}) já foi registrada para o estorno.`
+                : ' Por favor, peça ao cliente para informar a chave Pix dele para realizarmos a devolução.'
+            }`
+          : `Pedido ${pedidoCancelado.numero} cancelado com sucesso no sistema.`,
         pedido: {
           id: pedidoCancelado.id,
           numero: pedidoCancelado.numero,
           status: pedidoCancelado.status,
           total: pedidoCancelado.total,
+          valorDevolucao: pedidoCancelado.valorDevolucao,
+          chavePixEstorno: pedidoCancelado.chavePixEstorno,
         },
       });
     } catch (error) {
@@ -749,6 +874,86 @@ export const botController = {
         success: false,
         error: 'Erro interno ao tentar cancelar o pedido no sistema.',
       });
+    }
+  },
+
+  async registrarChavePixEstorno(req: Request, res: Response) {
+    try {
+      const telefoneRaw = req.body?.telefoneCliente || req.body?.telefone || '';
+      const numeroRaw = req.body?.numeroPedido || req.body?.numero || '';
+      const chavePixLimpa = String(req.body?.chavePixEstorno || req.body?.chavePix || '').trim();
+
+      if (!chavePixLimpa) {
+        return res.status(400).json({ success: false, error: 'Chave Pix é obrigatória.' });
+      }
+
+      const cleanPhone = normalizePhone(telefoneRaw);
+      if (cleanPhone.length < 10) {
+        return res.status(400).json({ success: false, error: 'Telefone do cliente inválido.' });
+      }
+
+      const variants = buildExactPhoneVariants(cleanPhone);
+      const client = await prisma.client.findFirst({ where: { telefone: { in: variants } } });
+      if (!client) {
+        return res.status(404).json({ success: false, error: 'Cliente não encontrado.' });
+      }
+
+      const pendentes = await prisma.order.findMany({
+        where: { clienteId: client.id, status: 'AGUARDANDO_ESTORNO' },
+        orderBy: { canceladoEm: 'desc' },
+      });
+
+      if (pendentes.length === 0) {
+        return res.status(404).json({
+          success: false,
+          error: 'Não há pedido aguardando devolução para este cliente.',
+        });
+      }
+
+      let target = pendentes[0];
+      const reqNumInt = extractOrderNumberInt(numeroRaw);
+      if (numeroRaw) {
+        const found = pendentes.find((o) => {
+          if (o.numero.toLowerCase() === String(numeroRaw).trim().toLowerCase()) return true;
+          return reqNumInt !== null && extractOrderNumberInt(o.numero) === reqNumInt;
+        });
+        if (found) target = found;
+      }
+
+      const nota = `[Chave Pix para devolução informada pelo cliente via WhatsApp em ${formatNowBr()}: ${chavePixLimpa}]`;
+      const obsAtualizadas = target.observacoesGerais ? `${target.observacoesGerais}\n${nota}` : nota;
+
+      const atualizado = await prisma.order.update({
+        where: { id: target.id },
+        data: {
+          chavePixEstorno: chavePixLimpa,
+          observacoesGerais: obsAtualizadas,
+        },
+        include: {
+          cliente: { include: { enderecos: { orderBy: { lastUsedAt: 'desc' }, take: 5 } } },
+          entregador: true,
+          itens: { include: { produto: true } },
+        },
+      });
+
+      sseService.broadcast('ORDER_UPDATED', atualizado);
+      emitTrackingUpdate(atualizado.trackingToken);
+
+      return res.json({
+        success: true,
+        mensagem: `Chave Pix (${chavePixLimpa}) salva no pedido ${atualizado.numero} para devolução de ${formatBRL(
+          atualizado.valorDevolucao
+        )}.`,
+        pedido: {
+          id: atualizado.id,
+          numero: atualizado.numero,
+          valorDevolucao: atualizado.valorDevolucao,
+          chavePixEstorno: atualizado.chavePixEstorno,
+        },
+      });
+    } catch (error) {
+      console.error('Erro ao registrar chave Pix de estorno via bot:', error);
+      return res.status(500).json({ success: false, error: 'Erro interno ao registrar chave Pix.' });
     }
   },
 };
